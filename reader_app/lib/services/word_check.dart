@@ -38,6 +38,10 @@ const checkingRulesText = '''
 
 ٥. أي تغيير تلقائي يُعرض عليك أولاً، ويمكنك رفض أي كلمة منه.
 
+٦. الآيات القرآنية تُقارن حرفاً حرفاً (مع الهمزات) بالنص الموثّق من مشروع «تنزيل» (٦٢٣٦ آية)، ويمكن كتابتها بالتشكيل الكامل كما في المصحف. من القائمة: «تدقيق الآيات وأسماء الله».
+
+٧. أسماء الله الحسنى ولفظ الجلالة محميّة: الاسم المكتوب صحيحاً لا يُغيَّر أبداً، وأي كلمة تشبه اسماً من أسماء الله وفيها حرف خطأ تُعلَّم ويُقترح الاسم الصحيح أولاً.
+
 الكلمات المشكوك فيها يظهر تحتها خط برتقالي منقّط. اضغط عليها مطولاً لترى الأصل والاقتراحات.''';
 
 // ----------------------------------------------------------------- normalising
@@ -72,6 +76,53 @@ String skeleton(String n) {
 const _prefixes = ['وال', 'فال', 'بال', 'كال', 'لل', 'ال', 'و', 'ف', 'ب', 'ل', 'ك', 'س'];
 const _suffixes = ['هما', 'ها', 'هم', 'هن', 'كم', 'كن', 'نا', 'ات', 'ون', 'ين', 'ان', 'وا', 'ه', 'ك', 'ي', 'ة'];
 
+// ----------------------------------------------------------------- names of Allah
+const _allahNames = [
+  'الله', 'لله', 'اللهم', 'الرحمن', 'الرحيم', 'الملك', 'القدوس', 'السلام', 'المؤمن', 'المهيمن', 'العزيز', //
+  'الجبار', 'المتكبر', 'الخالق', 'البارئ', 'المصور', 'الغفار', 'القهار', 'الوهاب', 'الرزاق', 'الفتاح', //
+  'العليم', 'القابض', 'الباسط', 'الخافض', 'الرافع', 'المعز', 'المذل', 'السميع', 'البصير', 'الحكم', 'العدل', //
+  'اللطيف', 'الخبير', 'الحليم', 'العظيم', 'الغفور', 'الشكور', 'العلي', 'الكبير', 'الحفيظ', 'المقيت', //
+  'الحسيب', 'الجليل', 'الكريم', 'الرقيب', 'المجيب', 'الواسع', 'الحكيم', 'الودود', 'المجيد', 'الباعث', //
+  'الشهيد', 'الحق', 'الوكيل', 'القوي', 'المتين', 'الولي', 'الحميد', 'المحصي', 'المبدئ', 'المعيد', 'المحيي', //
+  'المميت', 'الحي', 'القيوم', 'الواجد', 'الماجد', 'الواحد', 'الأحد', 'الصمد', 'القادر', 'المقتدر', 'المقدم', //
+  'المؤخر', 'الأول', 'الآخر', 'الظاهر', 'الباطن', 'الوالي', 'المتعالي', 'البر', 'التواب', 'المنتقم', 'العفو', //
+  'الرؤوف', 'المقسط', 'الجامع', 'الغني', 'المغني', 'المانع', 'الضار', 'النافع', 'النور', 'الهادي', 'البديع', //
+  'الباقي', 'الوارث', 'الرشيد', 'الصبور', 'الإله', 'سبحانه', 'تعالى', 'جلاله', 'ﷻ',
+];
+const _namePrefixes = ['', 'و', 'ف', 'ب', 'ت', 'ك', 'وب', 'فب', 'ول', 'فل'];
+
+final Map<String, String> _nameByNorm = {for (final n in _allahNames) normWord(n): n};
+final Map<String, String> _nameBySkeleton = {for (final n in _allahNames) skeleton(normWord(n)): n};
+
+/// True if [word] is a name of Allah written correctly (with an optional و/ف/ب… prefix).
+bool isAllahName(String word) {
+  final n = normWord(word);
+  for (final p in _namePrefixes) {
+    if (n.startsWith(p) && _nameByNorm.containsKey(n.substring(p.length))) return true;
+  }
+  return false;
+}
+
+/// If [word] looks like a name of Allah but has a wrong letter (e.g. «اللة»,
+/// «الرحمز»), returns the correct spelling (keeping the prefix); else null.
+String? allahNameFix(String word) {
+  final core = word.replaceAll(_edgePunct, '');
+  final n = normWord(core);
+  if (n.length < 3 || isAllahName(n)) return null;
+  for (final p in _namePrefixes) {
+    if (!n.startsWith(p)) continue;
+    final stem = n.substring(p.length);
+    if (stem.length < 3) continue;
+    final name = _nameBySkeleton[skeleton(stem)];
+    if (name != null) {
+      // keep the original prefix letters as written
+      final prefix = core.substring(0, math.min(p.length, core.length));
+      return '$prefix$name';
+    }
+  }
+  return null;
+}
+
 // ----------------------------------------------------------------- dictionary
 class ArabicDictionary {
   final Map<String, int> freq; // normalised → frequency
@@ -95,17 +146,32 @@ class ArabicDictionary {
   static Future<ArabicDictionary>? _loading;
 
   static Future<ArabicDictionary> load() => _loading ??= () async {
-        var raw = '';
+        var raw = '', quran = '';
         try {
           raw = await rootBundle.loadString('assets/dict/ar_50k.txt');
         } catch (_) {}
-        return compute(_buildDictionary, raw);
+        try {
+          quran = await rootBundle.loadString('assets/quran/quran_simple.txt');
+        } catch (_) {}
+        return compute(_buildDictionary, (raw, quran));
       }();
 }
 
-ArabicDictionary _buildDictionary(String raw) {
+ArabicDictionary _buildDictionary((String, String) input) {
+  final (raw, quran) = input;
   final freq = <String, int>{};
   final display = <String, String>{};
+  // Every word of the Quran is a known word (also helps classical texts).
+  for (final line in quran.split('\n')) {
+    final parts = line.split('\t');
+    if (parts.length < 3) continue;
+    for (final w in parts[2].split(' ')) {
+      final n = normWord(w);
+      if (n.isEmpty) continue;
+      freq[n] = (freq[n] ?? 0) + 20;
+      display.putIfAbsent(n, () => w.replaceAll(_diac, ''));
+    }
+  }
   for (final line in const LineSplitter().convert(raw)) {
     final parts = line.trim().split(' ');
     if (parts.isEmpty || parts[0].isEmpty) continue;
@@ -278,13 +344,32 @@ class WordChecker {
       if (_inLexicon(d)) scores[d] = math.max(scores[d] ?? -1, _score(d) - 1);
     }
     final ranked = scores.keys.toList()..sort((a, b) => scores[b]!.compareTo(scores[a]!));
-    return ranked.take(max).map((w) => dict.display[w] ?? w).toList();
+    final out = ranked.take(max).map((w) => dict.display[w] ?? w).toList();
+    final name = nameFix(word, 100);
+    if (name != null) {
+      out.remove(name);
+      out.insert(0, name); // rule 7: the name of Allah first
+    }
+    return out.take(max).toList();
+  }
+
+  /// Rule 7: the correct name of Allah if [word] is a misread one.
+  /// «الله» and its forms are always checked; other names only when the word
+  /// is not an ordinary known word (so «العين» is not taken for «الغني»).
+  String? nameFix(String word, int conf) {
+    final f = allahNameFix(word);
+    if (f == null) return null;
+    final fn = normWord(f);
+    final jalalah = fn.endsWith('الله') || fn.endsWith('لله') || fn.endsWith('اللهم');
+    if (jalalah || conf < 80 || !isKnown(word)) return f;
+    return null;
   }
 
   /// Rule 2.
   bool isSuspicious(String word, int conf) {
     final n = normWord(word);
     if (n.isEmpty || confirmed.contains(n)) return false;
+    if (nameFix(word, conf) != null) return true; // rule 7
     final hasArabic = _arabicLetter.hasMatch(n);
     if (hasArabic && (_latinLetter.hasMatch(n) || _digit.hasMatch(n))) return true;
     if (conf < 65) return true;
@@ -359,6 +444,7 @@ List<WordChange> planPageMerge(BookDocument book, int page, OcrPage fresh, WordC
         final newConf = ni < nw.wc.length ? nw.wc[ni] : 0;
         if (newCore.isEmpty) continue;
         if (!checker.isSuspicious(old.text, old.conf)) continue; // rule 3: only suspicious words
+        if (isAllahName(old.text)) continue; // rule 7: a correct name of Allah is never changed
         if (_arabicLetter.hasMatch(newCore) && _latinLetter.hasMatch(newCore)) continue;
         final better = newConf >= old.conf + 10 || (checker.isKnown(newCore) && !checker.isKnown(old.text));
         if (better) changes.add(WordChange(i, old, newCore));

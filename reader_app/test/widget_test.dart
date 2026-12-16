@@ -5,6 +5,7 @@ import 'package:book_reader/models/book_models.dart';
 import 'package:book_reader/services/book_search.dart';
 import 'package:book_reader/services/page_index.dart';
 import 'package:book_reader/services/pdf_converter.dart';
+import 'package:book_reader/services/quran_check.dart';
 import 'package:book_reader/services/word_check.dart';
 
 void main() {
@@ -135,6 +136,50 @@ void main() {
       final nb = replaceWord(b, t, 'كتاب');
       expect(nb.text, 'قال: «كتاب»، ثم');
       expect(tokenize(nb)[1].conf, 100);
+    });
+  });
+
+  group('Quran and names of Allah', () {
+    final q = QuranIndex.fromText(
+      '2\t255\tاللَّهُ لَا إِلَٰهَ إِلَّا هُوَ الْحَيُّ الْقَيُّومُ ۚ لَا تَأْخُذُهُ سِنَةٌ وَلَا نَوْمٌ\n'
+          '112\t1\tقُلْ هُوَ اللَّهُ أَحَدٌ\n'
+          '112\t2\tاللَّهُ الصَّمَدُ\n',
+      '2\tالبقرة\n112\tالإخلاص\n',
+    );
+    BookDocument bookOf(String text) => BookDocument(
+          bookId: 'q',
+          title: 't',
+          language: 'ar',
+          totalPages: 1,
+          blocks: [BookBlock(id: 'p001_b001', page: 1, type: BookBlockType.paragraph, text: text)],
+        );
+
+    test('verse with OCR errors is found and fixed letter by letter (hamza included)', () {
+      final book = bookOf('قال تعالى: ﴿اللة لا إله إلا هو الحي الفيوم﴾ وقال ﴿قل هو الله احد الله الصمد﴾ انتهى');
+      final verses = findVerses(book, q);
+      expect(verses.length, 2);
+      expect(verses[0].label, contains('البقرة'));
+      expect(verses[1].label, contains('الإخلاص'));
+      applyQuranFixes(book, verses, const [], withTashkeel: false);
+      expect(book.blocks.single.text, 'قال تعالى: ﴿الله لا إله إلا هو الحي القيوم﴾ وقال ﴿قل هو الله أحد الله الصمد﴾ انتهى');
+    });
+
+    test('verse can be written with full tashkeel', () {
+      final book = bookOf('﴿قل هو الله أحد الله الصمد﴾');
+      final verses = findVerses(book, q);
+      applyQuranFixes(book, verses, const [], withTashkeel: true);
+      expect(book.blocks.single.text, '﴿قُلْ هُوَ اللَّهُ أَحَدٌ اللَّهُ الصَّمَدُ﴾');
+    });
+
+    test('names of Allah: misread name fixed, correct name and ordinary words untouched', () {
+      final dict = ArabicDictionary.fromFrequencies({'العين': 300, 'في': 900});
+      final book = bookOf('وتوكل على اللة الرحمز وفي العين دمعة والله غفور');
+      final c = WordChecker(dict, book);
+      final fixes = findNameFixes(book, c);
+      expect(fixes.map((f) => f.fixed).toList(), ['الله', 'الرحمن']);
+      expect(c.isSuspicious('العين', 90), false);
+      expect(c.isSuspicious('والله', 90), false);
+      expect(c.suggestions('اللة').first, 'الله');
     });
   });
 

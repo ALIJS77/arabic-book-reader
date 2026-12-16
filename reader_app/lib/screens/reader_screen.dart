@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../models/book_models.dart';
 import '../services/page_index.dart';
 import '../services/page_source.dart';
+import '../services/quran_check.dart';
 import '../services/word_check.dart';
 import '../services/reader_storage_service.dart';
 import '../theme/reader_theme.dart';
@@ -529,6 +530,135 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (mounted) await _blockActions(i, t.start);
   }
 
+  /// Rules 6-7: compare Quran passages with the authenticated text and check
+  /// the names of Allah. Shows everything first; applies only what is ticked.
+  Future<void> _openQuranCheck() async {
+    final nav = Navigator.of(_ctx, rootNavigator: true);
+    showDialog<void>(
+      context: _ctx,
+      barrierDismissible: false,
+      builder: (ctx) => const PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(children: [
+            SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
+            SizedBox(width: 16),
+            Expanded(child: Text('أقارن الآيات بنص المصحف الموثّق…')),
+          ]),
+        ),
+      ),
+    );
+    List<VerseMatch> verses;
+    List<NameFix> names;
+    try {
+      final q = await QuranIndex.load();
+      final checker = _checker ?? WordChecker(await ArabicDictionary.load(), book);
+      _checker ??= checker;
+      verses = findVerses(book, q);
+      names = findNameFixes(book, checker);
+    } catch (e) {
+      nav.pop();
+      _toast('تعذر التدقيق: $e');
+      return;
+    }
+    nav.pop();
+    if (!mounted) return;
+    final withErrors = verses.where((v) => v.fixes.isNotEmpty).length;
+    if (withErrors == 0 && names.isEmpty && verses.isEmpty) {
+      _toast('لم أجد آيات أو أسماء تحتاج تصحيح ✓');
+      return;
+    }
+    var withTashkeel = false;
+    final apply = await showModalBottomSheet<bool>(
+      context: _ctx,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final shown = verses.where((v) => v.fixes.isNotEmpty || (withTashkeel && v.tokens.length >= 5)).toList();
+        String pageOf(int bi) => 'صفحة ${book.blocks[bi].page}';
+        return SizedBox(
+          height: MediaQuery.sizeOf(ctx).height * 0.85,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Text(
+                  'وجدت ${verses.length} مقطعاً قرآنياً، فيها أخطاء: $withErrors · أسماء الله تحتاج تصحيح: ${names.length}',
+                  style: Theme.of(ctx).textTheme.titleSmall,
+                ),
+              ),
+              SwitchListTile(
+                value: withTashkeel,
+                onChanged: (v) => setLocal(() => withTashkeel = v),
+                title: const Text('اكتب الآيات بالتشكيل الكامل كما في المصحف'),
+                subtitle: const Text('بدونه: تُصحَّح الحروف الخطأ فقط.'),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: ListView(
+                  children: [
+                    for (final v in shown)
+                      CheckboxListTile(
+                        value: v.accepted,
+                        onChanged: (x) => setLocal(() => v.accepted = x ?? false),
+                        title: Text('${v.label} – ${pageOf(v.blockIndex)}'),
+                        subtitle: Text(
+                          v.fixes.isEmpty
+                              ? 'الحروف سليمة – ستُكتب بالتشكيل'
+                              : v.fixes.take(8).map((k) => '${v.tokens[k].text} ← ${v.quranPlain[k]}').join('،  '),
+                          style: const TextStyle(fontSize: 16),
+                        ),
+                      ),
+                    if (names.isNotEmpty)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
+                        child: Text('أسماء الله', style: TextStyle(fontWeight: FontWeight.bold)),
+                      ),
+                    for (final n in names)
+                      CheckboxListTile(
+                        value: n.accepted,
+                        onChanged: (x) => setLocal(() => n.accepted = x ?? false),
+                        title: Text('${n.token.text} ← ${n.fixed}', style: const TextStyle(fontSize: 18)),
+                        subtitle: Text(pageOf(n.blockIndex)),
+                      ),
+                  ],
+                ),
+              ),
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(children: [
+                    Expanded(
+                      child: OutlinedButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: shown.isEmpty && names.isEmpty
+                            ? null
+                            : () {
+                                for (final v in verses) {
+                                  if (!shown.contains(v)) v.accepted = false;
+                                }
+                                Navigator.pop(ctx, true);
+                              },
+                        child: const Text('طبّق المختار'),
+                      ),
+                    ),
+                  ]),
+                ),
+              ),
+            ],
+          ),
+        );
+      }),
+    );
+    if (apply != true || !mounted) return;
+    final n = applyQuranFixes(book, verses, names, withTashkeel: withTashkeel);
+    await _afterEdit('تم: $n كلمة طابقت نص المصحف ✓');
+  }
+
   void _showRules() {
     showDialog<void>(
       context: _ctx,
@@ -687,6 +817,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               case 'rules':
                 _showRules();
                 break;
+              case 'quran':
+                _openQuranCheck();
+                break;
               case 'mark':
                 final next = _prefs.copyWith(markSuspicious: !_prefs.markSuspicious);
                 setState(() => _prefs = next);
@@ -695,6 +828,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             }
           },
           itemBuilder: (ctx) => [
+            const PopupMenuItem(
+              value: 'quran',
+              child: ListTile(leading: Icon(Icons.menu_book), title: Text('تدقيق الآيات وأسماء الله')),
+            ),
             const PopupMenuItem(
               value: 'review',
               child: ListTile(leading: Icon(Icons.spellcheck), title: Text('مراجعة الكلمات المشكوك فيها')),

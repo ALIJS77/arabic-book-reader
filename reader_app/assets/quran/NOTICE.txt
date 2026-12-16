@@ -1,0 +1,4 @@
+Quran text: Tanzil Quran Text (Simple), Copyright (C) 2007-2024 Tanzil Project.
+License: Creative Commons Attribution 3.0. This copy is verbatim (only the file
+layout was changed to "chapter<TAB>verse<TAB>text"); the text itself must not be
+changed. Source: https://tanzil.net — obtained via https://github.com/risan/quran-json
