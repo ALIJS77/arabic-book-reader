@@ -68,6 +68,7 @@ class BookLibrary {
       for (final a in assets) {
         try {
           final book = await compute(_parseBook, await rootBundle.loadString(a));
+          if (out.any((x) => x.bookId == book.bookId)) continue; // a corrected copy exists
           out.add(BookEntry(bookId: book.bookId, title: book.title, source: BookSource.asset, path: a));
         } catch (e) {
           debugPrint('Skipping invalid asset book $a: $e');
@@ -78,7 +79,7 @@ class BookLibrary {
     }
 
     final sample = buildSampleBook();
-    out.add(BookEntry(bookId: sample.bookId, title: sample.title, source: BookSource.sample));
+    if (!out.any((x) => x.bookId == sample.bookId)) out.add(BookEntry(bookId: sample.bookId, title: sample.title, source: BookSource.sample));
     return out;
   }
 

@@ -57,6 +57,26 @@ double _asDouble(dynamic v, double fallback) {
   return fallback;
 }
 
+/// Where a line of a block sits on the original page (coordinates 0..1).
+class SourceLine {
+  final String text;
+  final double x0, y0, x1, y1;
+
+  const SourceLine(this.text, this.x0, this.y0, this.x1, this.y1);
+
+  factory SourceLine.fromJson(Map<String, dynamic> j) {
+    final b = (j['b'] as List).map((e) => (e as num).toDouble()).toList();
+    return SourceLine((j['t'] ?? '').toString(), b[0], b[1], b[2], b[3]);
+  }
+
+  Map<String, dynamic> toJson() {
+    double r(double v) => (v * 10000).roundToDouble() / 10000;
+    return {'t': text, 'b': [r(x0), r(y0), r(x1), r(y1)]};
+  }
+
+  SourceLine withText(String t) => SourceLine(t, x0, y0, x1, y1);
+}
+
 class BookBlock {
   final String id;
   final int page;
@@ -65,6 +85,12 @@ class BookBlock {
   final String? printedPage;
   final bool lowConfidence;
 
+  /// Original-page positions of this block's lines (null if unknown).
+  final List<SourceLine>? source;
+
+  /// True once the reader corrected this block by hand or by re-reading.
+  final bool edited;
+
   const BookBlock({
     required this.id,
     required this.page,
@@ -72,7 +98,37 @@ class BookBlock {
     required this.text,
     this.printedPage,
     this.lowConfidence = false,
+    this.source,
+    this.edited = false,
   });
+
+  BookBlock copyWith({String? text, List<SourceLine>? source, bool? edited, bool? lowConfidence}) => BookBlock(
+        id: id,
+        page: page,
+        type: type,
+        text: text ?? this.text,
+        printedPage: printedPage,
+        lowConfidence: lowConfidence ?? this.lowConfidence,
+        source: source ?? this.source,
+        edited: edited ?? this.edited,
+      );
+
+  /// Character range of each source line inside [text], or null if the text
+  /// no longer matches the lines (e.g. after a manual edit).
+  List<(int, int)>? lineRanges() {
+    final src = source;
+    if (src == null || src.isEmpty) return null;
+    final out = <(int, int)>[];
+    var cursor = 0;
+    for (final l in src) {
+      final t = l.text.trim();
+      final i = text.indexOf(t, cursor);
+      if (t.isEmpty || i < 0) return null;
+      out.add((i, i + t.length));
+      cursor = i + t.length;
+    }
+    return out;
+  }
 
   factory BookBlock.fromJson(Map<String, dynamic> json, {int index = 0, int fallbackPage = 1}) {
     final page = _asInt(json['page'], fallbackPage);
@@ -85,6 +141,13 @@ class BookBlock {
       text: (json['text'] ?? '').toString(),
       printedPage: json['printed_page']?.toString(),
       lowConfidence: json['low_confidence'] == true,
+      source: json['src'] is List
+          ? (json['src'] as List)
+              .whereType<Map>()
+              .map((m) => SourceLine.fromJson(Map<String, dynamic>.from(m)))
+              .toList()
+          : null,
+      edited: json['edited'] == true,
     );
   }
 
@@ -95,6 +158,8 @@ class BookBlock {
         'text': text,
         if (printedPage != null) 'printed_page': printedPage,
         if (lowConfidence) 'low_confidence': true,
+        if (source != null) 'src': source!.map((l) => l.toJson()).toList(),
+        if (edited) 'edited': true,
       };
 }
 

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import '../models/book_models.dart';
 import '../theme/reader_theme.dart';
@@ -26,8 +27,12 @@ class BlockView extends StatelessWidget {
   final bool highlighted;
   final bool isFirstFootnote;
 
+  /// Long-press on the text: receives the character offset under the finger.
+  final void Function(int offset)? onLongPressAt;
+
   const BlockView({
     this.isFirstFootnote = false,
+    this.onLongPressAt,
     super.key,
     required this.block,
     required this.prefs,
@@ -35,6 +40,8 @@ class BlockView extends StatelessWidget {
     required this.bookRtl,
     this.highlighted = false,
   });
+
+  Widget _t(Text t) => onLongPressAt == null ? t : PressableText(onLongPressAt: onLongPressAt!, child: t);
 
   @override
   Widget build(BuildContext context) {
@@ -53,7 +60,7 @@ class BlockView extends StatelessWidget {
       case BookBlockType.heading:
         child = Padding(
           padding: const EdgeInsets.only(top: 22, bottom: 10),
-          child: Text(
+          child: _t(Text(
             block.text,
             softWrap: true,
             textDirection: dir,
@@ -64,25 +71,25 @@ class BlockView extends StatelessWidget {
               height: 1.4,
               color: palette.accent,
             ),
-          ),
+          )),
         );
         break;
       case BookBlockType.listItem:
         child = Padding(
           padding: const EdgeInsetsDirectional.only(start: 14, top: 4, bottom: 6),
-          child: Text(block.text, softWrap: true, textDirection: dir, style: base),
+          child: _t(Text(block.text, softWrap: true, textDirection: dir, style: base)),
         );
         break;
       case BookBlockType.caption:
         child = Padding(
           padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Text(
+          child: _t(Text(
             block.text,
             softWrap: true,
             textDirection: dir,
             textAlign: TextAlign.center,
             style: base.copyWith(fontSize: prefs.fontSize * 0.85, fontStyle: FontStyle.italic, color: palette.secondary),
-          ),
+          )),
         );
         break;
       case BookBlockType.footnote:
@@ -97,13 +104,13 @@ class BlockView extends StatelessWidget {
                   padding: const EdgeInsets.only(bottom: 6, top: 4),
                   child: SizedBox(width: 90, child: Divider(color: palette.secondary, thickness: 1, height: 1)),
                 ),
-              Text(
+              _t(Text(
                 block.text,
                 softWrap: true,
                 textDirection: dir,
                 textAlign: TextAlign.justify,
                 style: base.copyWith(fontSize: prefs.fontSize * 0.78, color: palette.secondary),
-              ),
+              )),
             ],
           ),
         );
@@ -113,13 +120,13 @@ class BlockView extends StatelessWidget {
       case BookBlockType.pageMarker:
         child = Padding(
           padding: const EdgeInsets.only(bottom: 14),
-          child: Text(
+          child: _t(Text(
             block.text,
             softWrap: true,
             textDirection: dir,
             textAlign: TextAlign.justify,
             style: base,
-          ),
+          )),
         );
     }
 
@@ -166,6 +173,37 @@ class BlockView extends StatelessWidget {
           Expanded(child: Divider(color: palette.divider, thickness: 1)),
         ],
       ),
+    );
+  }
+}
+
+
+/// Text that reports which character was long-pressed.
+class PressableText extends StatefulWidget {
+  final Text child;
+  final void Function(int offset) onLongPressAt;
+  const PressableText({super.key, required this.child, required this.onLongPressAt});
+
+  @override
+  State<PressableText> createState() => _PressableTextState();
+}
+
+class _PressableTextState extends State<PressableText> {
+  final _key = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onLongPressStart: (d) {
+        var offset = 0;
+        final ro = _key.currentContext?.findRenderObject();
+        if (ro is RenderParagraph && ro.hasSize) {
+          offset = ro.getPositionForOffset(ro.globalToLocal(d.globalPosition)).offset;
+        }
+        widget.onLongPressAt(offset);
+      },
+      child: KeyedSubtree(key: _key, child: widget.child),
     );
   }
 }

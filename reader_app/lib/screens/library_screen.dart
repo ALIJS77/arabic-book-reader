@@ -94,7 +94,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
       final book = await widget.library.load(e);
       if (!mounted) return;
       await Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => ReaderScreen(book: book, storage: widget.storage)),
+        MaterialPageRoute(
+          builder: (_) => ReaderScreen(
+            book: book,
+            storage: widget.storage,
+            onSave: (b) async {
+              await widget.library.saveConverted(b);
+            },
+          ),
+        ),
       );
       if (mounted) setState(() {}); // refresh "last page" labels
     } catch (err) {

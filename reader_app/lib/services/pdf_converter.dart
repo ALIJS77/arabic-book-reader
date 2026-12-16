@@ -43,16 +43,25 @@ class OcrPage {
   final double width, height;
   final List<OcrLine> lines;
 
-  const OcrPage(this.page, this.width, this.height, this.lines);
+  /// Lines came from the PDF's own text layer (positions are not real).
+  final bool textLayer;
 
-  Map<String, dynamic> toJson() =>
-      {'page': page, 'w': width, 'h': height, 'lines': lines.map((l) => l.toJson()).toList()};
+  const OcrPage(this.page, this.width, this.height, this.lines, {this.textLayer = false});
+
+  Map<String, dynamic> toJson() => {
+        'page': page,
+        'w': width,
+        'h': height,
+        if (textLayer) 'tl': true,
+        'lines': lines.map((l) => l.toJson()).toList(),
+      };
 
   factory OcrPage.fromJson(Map<String, dynamic> j) => OcrPage(
         (j['page'] as num).toInt(),
         (j['w'] as num).toDouble(),
         (j['h'] as num).toDouble(),
         (j['lines'] as List).map((e) => OcrLine.fromJson(Map<String, dynamic>.from(e as Map))).toList(),
+        textLayer: j['tl'] == true,
       );
 }
 
@@ -208,7 +217,7 @@ List<(int, bool)> _marginCandidates(OcrPage p, {double frac = 0.08, int edge = 2
     for (var i = 0; i < p.lines.length; i++) {
       if (!drop.contains(i) && !_decorativeRe.hasMatch(p.lines[i].text)) kept.add(p.lines[i]);
     }
-    out.add(OcrPage(p.page, p.width, p.height, kept));
+    out.add(OcrPage(p.page, p.width, p.height, kept, textLayer: p.textLayer));
   }
   return (out, printed);
 }
@@ -316,6 +325,9 @@ BookDocument buildBook(
       ));
     }
     var n = 0;
+    List<SourceLine>? src(List<OcrLine> ls) => p.textLayer
+        ? null
+        : [for (final l in ls) SourceLine(l.text, l.x0 / p.width, l.y0 / p.height, l.x1 / p.width, l.y1 / p.height)];
     final (body, foot) = _splitFootnotes(p, medianH);
     for (final para in _paragraphs(body, medianH)) {
       final text = _join(para);
@@ -328,6 +340,7 @@ BookDocument buildBook(
         type: _classify(para, text, medianH),
         text: text,
         lowConfidence: conf < 60,
+        source: src(para),
       ));
     }
     final notes = <List<OcrLine>>[];
@@ -342,7 +355,13 @@ BookDocument buildBook(
       final text = _join(fn);
       if (text.isEmpty) continue;
       n++;
-      blocks.add(BookBlock(id: 'p${pad(p.page)}_b${pad(n)}', page: p.page, type: BookBlockType.footnote, text: text));
+      blocks.add(BookBlock(
+        id: 'p${pad(p.page)}_b${pad(n)}',
+        page: p.page,
+        type: BookBlockType.footnote,
+        text: text,
+        source: src(fn),
+      ));
     }
   }
   return BookDocument(
@@ -476,6 +495,6 @@ class PdfConverter {
       }
       y += 12;
     }
-    return OcrPage(pno, 1000, math.max(y, 12), lines);
+    return OcrPage(pno, 1000, math.max(y, 12), lines, textLayer: true);
   }
 }

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../models/book_models.dart';
 import '../services/page_index.dart';
+import '../services/page_source.dart';
 import '../services/reader_storage_service.dart';
 import '../theme/reader_theme.dart';
 import '../widgets/block_view.dart';
@@ -12,12 +13,16 @@ import '../widgets/checkpoints_sheet.dart';
 import '../widgets/dialogs.dart';
 import '../widgets/original_page_viewer.dart';
 import '../widgets/search_sheet.dart';
+import '../widgets/verify_sheet.dart';
 
 class ReaderScreen extends StatefulWidget {
   final BookDocument book;
   final ReaderStorageService storage;
 
-  const ReaderScreen({super.key, required this.book, required this.storage});
+  /// Called after the reader corrects text, to persist the book.
+  final Future<void> Function(BookDocument book)? onSave;
+
+  const ReaderScreen({super.key, required this.book, required this.storage, this.onSave});
 
   @override
   State<ReaderScreen> createState() => _ReaderScreenState();
@@ -26,7 +31,8 @@ class ReaderScreen extends StatefulWidget {
 class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver {
   static const double _hPad = 20;
 
-  late final PageIndex _index = PageIndex(widget.book);
+  late PageIndex _index = PageIndex(widget.book);
+  late final PageSource? _pageSource = PageSource.forBook(widget.book);
   final ScrollController _scroll = ScrollController();
   final GlobalKey _viewportKey = GlobalKey();
 
@@ -41,7 +47,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   late ReaderPreferences _prefs;
   late List<ReadingCheckpoint> _checkpoints;
-  late final List<bool> _isFirstFootnote;
+  late List<bool> _isFirstFootnote;
 
   Timer? _throttle;
   Timer? _saveDebounce;
@@ -63,10 +69,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.addObserver(this);
     _prefs = widget.storage.loadPreferences(book.bookId);
     _checkpoints = widget.storage.loadCheckpoints(book.bookId);
-    _isFirstFootnote = List.generate(
-      book.blocks.length,
-      (i) => book.blocks[i].type == BookBlockType.footnote && (i == 0 || book.blocks[i - 1].type != BookBlockType.footnote),
-    );
+    _computeFootnoteFlags();
 
     final last = widget.storage.loadLastPosition(book.bookId);
     final lastIndex = last == null ? null : _index.indexByBlockId[last.blockId];
@@ -98,6 +101,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _scroll.dispose();
     _currentPage.dispose();
     super.dispose();
+  }
+
+  void _computeFootnoteFlags() {
+    _isFirstFootnote = List.generate(
+      book.blocks.length,
+      (i) => book.blocks[i].type == BookBlockType.footnote && (i == 0 || book.blocks[i - 1].type != BookBlockType.footnote),
+    );
   }
 
   // ------------------------------------------------------------- position tracking
@@ -273,47 +283,111 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     ));
   }
 
-  Future<void> _blockActions(int i) async {
+  /// Long-press on a block (optionally at a character): verify / correct it.
+  Future<void> _blockActions(int i, [int? offset]) async {
     final b = book.blocks[i];
     if (b.type == BookBlockType.pageMarker) return;
-    final action = await showModalBottomSheet<String>(
+    final r = await showVerifySheet(_ctx, block: b, charOffset: offset, source: _pageSource);
+    if (r == null || !mounted) return;
+    switch (r.kind) {
+      case VerifyKind.replace:
+        book.blocks[i] = b.copyWith(text: r.text, source: r.source, edited: true, lowConfidence: false);
+        await _afterEdit('تم حفظ التصحيح ✓');
+        setState(() => _highlightIndex = i);
+        _highlightTimer?.cancel();
+        _highlightTimer = Timer(const Duration(milliseconds: 1400), () {
+          if (mounted) setState(() => _highlightIndex = null);
+        });
+      case VerifyKind.recheckPage:
+        await _recheckPage(b.page);
+      case VerifyKind.original:
+        _openOriginalPage(b.page);
+      case VerifyKind.copy:
+        await Clipboard.setData(ClipboardData(text: b.text));
+        _toast('تم نسخ النص');
+      case VerifyKind.bookmark:
+        await _addCheckpoint(atIndex: i);
+    }
+  }
+
+  Future<void> _afterEdit(String message) async {
+    setState(() {
+      _index = PageIndex(book);
+      _computeFootnoteFlags();
+      _activeIndex = _activeIndex.clamp(0, book.blocks.length - 1);
+    });
+    try {
+      await widget.onSave?.call(book);
+      _toast(message);
+    } catch (e) {
+      _toast('تعذر حفظ التصحيح: $e');
+    }
+  }
+
+  /// Re-reads a whole page at higher resolution, previews it, then replaces it.
+  Future<void> _recheckPage(int page) async {
+    final src = _pageSource;
+    if (src == null) return;
+    final nav = Navigator.of(_ctx, rootNavigator: true);
+    showDialog<void>(
       context: _ctx,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.bookmark_add_outlined),
-              title: const Text('حفظ علامة عند هذه الفقرة'),
-              onTap: () => Navigator.pop(ctx, 'mark'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.copy),
-              title: const Text('نسخ النص'),
-              onTap: () => Navigator.pop(ctx, 'copy'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.image_search_outlined),
-              title: Text('مقارنة مع الصفحة الأصلية ${b.page}'),
-              onTap: () => Navigator.pop(ctx, 'orig'),
-            ),
-          ],
+      barrierDismissible: false,
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(children: [
+            const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
+            const SizedBox(width: 16),
+            Expanded(child: Text('جارٍ إعادة قراءة الصفحة $page بدقة أعلى…')),
+          ]),
         ),
       ),
     );
-    switch (action) {
-      case 'mark':
-        await _addCheckpoint(atIndex: i);
-        break;
-      case 'copy':
-        await Clipboard.setData(ClipboardData(text: b.text));
-        _toast('تم نسخ النص');
-        break;
-      case 'orig':
-        _openOriginalPage(b.page);
-        break;
+    List<BookBlock> fresh;
+    try {
+      final ocr = await Rereader.rereadPage(src, page);
+      fresh = await Rereader.blocksForPage(book, ocr);
+    } catch (e) {
+      nav.pop();
+      _toast('تعذرت إعادة القراءة: $e');
+      return;
     }
+    nav.pop();
+    if (!mounted) return;
+    if (fresh.isEmpty) {
+      _toast('لم يُقرأ أي نص من الصفحة $page');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: _ctx,
+      builder: (ctx) => AlertDialog(
+        title: Text('القراءة الجديدة للصفحة $page'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Text(fresh.map((b) => b.text).join('\n\n'), style: const TextStyle(height: 1.7)),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إبقاء القديمة')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('استبدال الصفحة')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final blocks = book.blocks;
+    blocks.removeWhere((b) => b.page == page && b.type != BookBlockType.pageMarker);
+    var at = blocks.indexWhere((b) => b.page == page && b.type == BookBlockType.pageMarker);
+    if (at >= 0) {
+      at += 1;
+    } else {
+      at = blocks.indexWhere((b) => b.page > page);
+      if (at < 0) at = blocks.length;
+    }
+    blocks.insertAll(at, fresh.map((b) => b.copyWith(edited: true)));
+    await _afterEdit('تم تحديث الصفحة $page ✓');
+    final idx = _index.indexForPage(page);
+    if (idx != null) await _jumpToIndex(idx);
   }
 
   void _updatePrefs(ReaderPreferences p, {String? message}) {
@@ -369,17 +443,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                           index: i,
                           onMount: _mounted.add,
                           onUnmount: _mounted.remove,
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onLongPress: () => _blockActions(i),
-                            child: BlockView(
-                              block: book.blocks[i],
-                              prefs: _prefs,
-                              palette: palette,
-                              bookRtl: book.isRtl,
-                              highlighted: _highlightIndex == i,
-                              isFirstFootnote: _isFirstFootnote[i],
-                            ),
+                          child: BlockView(
+                            block: book.blocks[i],
+                            prefs: _prefs,
+                            palette: palette,
+                            bookRtl: book.isRtl,
+                            highlighted: _highlightIndex == i,
+                            isFirstFootnote: _isFirstFootnote[i],
+                            onLongPressAt: (offset) => _blockActions(i, offset),
                           ),
                         ),
                       ),
