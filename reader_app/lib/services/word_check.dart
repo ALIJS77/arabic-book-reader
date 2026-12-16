@@ -113,7 +113,16 @@ String? allahNameFix(String word) {
     if (!n.startsWith(p)) continue;
     final stem = n.substring(p.length);
     if (stem.length < 3) continue;
-    final name = _nameBySkeleton[skeleton(stem)];
+    var name = _nameBySkeleton[skeleton(stem)];
+    // One wrong letter in a longer name (e.g. «الرحمز» → «الرحمن»).
+    if (name == null && stem.length >= 5) {
+      for (final e in _nameByNorm.entries) {
+        if (e.key.length >= 5 && _oneEdit(stem, e.key)) {
+          name = e.value;
+          break;
+        }
+      }
+    }
     if (name != null) {
       // keep the original prefix letters as written
       final prefix = core.substring(0, math.min(p.length, core.length));
@@ -121,6 +130,29 @@ String? allahNameFix(String word) {
     }
   }
   return null;
+}
+
+/// True when [a] and [b] differ by exactly one substitution, insertion or deletion.
+bool _oneEdit(String a, String b) {
+  if (a == b || (a.length - b.length).abs() > 1) return false;
+  var i = 0, j = 0, edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] == b[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    if (++edits > 1) return false;
+    if (a.length > b.length) {
+      i++;
+    } else if (b.length > a.length) {
+      j++;
+    } else {
+      i++;
+      j++;
+    }
+  }
+  return edits + (a.length - i) + (b.length - j) == 1;
 }
 
 // ----------------------------------------------------------------- dictionary
