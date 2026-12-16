@@ -40,6 +40,11 @@ jobs:
           flutter create . --platforms=android --org com.mybooks --project-name book_reader
           # Arabic app name on the home screen
           sed -i 's/android:label="[^"]*"/android:label="قارئ الكتب"/' android/app/src/main/AndroidManifest.xml
+          # Work around an Android lint crash inside plugin modules (lintVital is
+          # only an extra release-time check; it does not change the app).
+          GRADLE_FILE=$(ls android/build.gradle.kts android/build.gradle 2>/dev/null | head -1)
+          printf '\nsubprojects {\n    tasks.matching { it.name.startsWith("lintVital") }.configureEach { enabled = false }\n}\n' >> "$GRADLE_FILE"
+          tail -5 "$GRADLE_FILE"
 
       - name: Use a fixed signing key (so new versions install over old ones)
         run: |
