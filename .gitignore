@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+extractor/out/
+reader_app/build/
+reader_app/.dart_tool/
+reader_app/android/
+reader_app/ios/
+reader_app/.flutter-plugins*
+reader_app/pubspec.lock
+reader_app/.metadata

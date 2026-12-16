@@ -1,0 +1,122 @@
+# Converts scanned PDF books to book.json on GitHub's servers.
+#
+# Two ways to use it from the phone:
+#  1) Upload a PDF (under 25 MB from the phone) into the `books/` folder.
+#  2) Actions tab → "Extract book" → Run workflow → paste a direct download
+#     link to a PDF (for big files, e.g. a Google Drive / Dropbox link).
+# Result: a new entry under "Releases" with the book's .json file.
+name: Extract book
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "books/**.pdf"
+      - "books/**.PDF"
+  workflow_dispatch:
+    inputs:
+      pdf_url:
+        description: "رابط تحميل مباشر لملف PDF (اختياري)"
+        required: false
+        default: ""
+      pdf_path:
+        description: "أو اسم ملف موجود في مجلد books مثل books/كتابي.pdf (اختياري)"
+        required: false
+        default: ""
+      title:
+        description: "اسم الكتاب (اختياري)"
+        required: false
+        default: ""
+      engine:
+        description: "المحرك: tesseract (سريع) أو auto (يستعمل نص الـPDF إن وجد)"
+        required: false
+        default: "tesseract"
+      pages:
+        description: "صفحات للتجربة مثل 1-20 (اتركه فارغاً لكل الكتاب)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Tesseract (Arabic + English)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng
+          tesseract --list-langs
+
+      - name: Install Python packages
+        run: pip install -r extractor/requirements.txt
+
+      - name: Find PDFs to process
+        id: find
+        env:
+          PDF_URL: ${{ github.event.inputs.pdf_url }}
+          PDF_PATH: ${{ github.event.inputs.pdf_path }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          mkdir -p work
+          : > work/list.txt
+          if [ -n "$PDF_URL" ]; then
+            # Google Drive share links → direct download
+            if echo "$PDF_URL" | grep -q "drive.google.com"; then
+              ID=$(echo "$PDF_URL" | sed -nE 's#.*/d/([^/]+).*#\1#p; s#.*[?&]id=([^&]+).*#\1#p' | head -1)
+              PDF_URL="https://drive.usercontent.google.com/download?id=${ID}&export=download&confirm=t"
+            fi
+            curl -L --fail -o "work/downloaded.pdf" "$PDF_URL"
+            echo "work/downloaded.pdf" >> work/list.txt
+          elif [ -n "$PDF_PATH" ]; then
+            echo "$PDF_PATH" >> work/list.txt
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            git diff --name-only --diff-filter=AM "$BEFORE" "$GITHUB_SHA" -- 'books/*.pdf' 'books/*.PDF' >> work/list.txt || true
+          else
+            git ls-files 'books/*.pdf' 'books/*.PDF' >> work/list.txt
+          fi
+          echo "PDFs:"; cat work/list.txt
+          test -s work/list.txt || { echo "لا يوجد ملف PDF للمعالجة"; exit 1; }
+
+      - name: Extract
+        env:
+          TITLE: ${{ github.event.inputs.title }}
+          ENGINE: ${{ github.event.inputs.engine || 'tesseract' }}
+          PAGES: ${{ github.event.inputs.pages }}
+        run: |
+          mkdir -p results
+          RANGE=""
+          if [ -n "$PAGES" ]; then
+            RANGE="--first-page ${PAGES%-*} --last-page ${PAGES#*-}"
+          fi
+          while IFS= read -r pdf; do
+            [ -z "$pdf" ] && continue
+            name=$(basename "$pdf"); name="${name%.*}"
+            [ "$name" = "downloaded" ] && [ -n "$TITLE" ] && name="$TITLE"
+            id=$(python -c "import sys,hashlib,re;n=sys.argv[1];s=re.sub(r'[^A-Za-z0-9]+','-',n).strip('-').lower();print((s[:30]+'-' if s else 'book-')+hashlib.md5(n.encode()).hexdigest()[:8])" "$name")
+            title_arg="${TITLE:-$name}"
+            echo "::group::$pdf → $id"
+            python extractor/extract_book.py --input "$pdf" --output "results/$id.json" \
+              --lang ara+eng --engine "$ENGINE" --book-id "$id" --title "$title_arg" $RANGE
+            echo "::endgroup::"
+          done < work/list.txt
+          ls -la results
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: book-${{ github.run_number }}
+          name: "كتاب جاهز – ${{ github.run_number }}"
+          body: |
+            حمّل ملف **.json** من الأسفل، ثم افتح التطبيق واضغط «إضافة كتاب من الجوال» واختر الملف.
+          files: results/*.json

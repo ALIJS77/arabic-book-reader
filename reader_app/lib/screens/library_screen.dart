@@ -1,0 +1,120 @@
+import 'package:flutter/material.dart';
+
+import '../services/book_library.dart';
+import '../services/reader_storage_service.dart';
+import 'reader_screen.dart';
+
+class LibraryScreen extends StatefulWidget {
+  final BookLibrary library;
+  final ReaderStorageService storage;
+
+  const LibraryScreen({super.key, required this.library, required this.storage});
+
+  @override
+  State<LibraryScreen> createState() => _LibraryScreenState();
+}
+
+class _LibraryScreenState extends State<LibraryScreen> {
+  late Future<List<BookEntry>> _books = widget.library.listBooks();
+  bool _busy = false;
+
+  void _refresh() => setState(() => _books = widget.library.listBooks());
+
+  void _snack(String m) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+
+  Future<void> _open(BookEntry e) async {
+    setState(() => _busy = true);
+    try {
+      final book = await widget.library.load(e);
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => ReaderScreen(book: book, storage: widget.storage)),
+      );
+      if (mounted) setState(() {}); // refresh "last page" labels
+    } catch (err) {
+      _snack('تعذر فتح الكتاب: $err');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _import() async {
+    setState(() => _busy = true);
+    try {
+      final e = await widget.library.importFromDevice();
+      if (e != null) {
+        _snack('تمت إضافة: ${e.title}');
+        _refresh();
+      }
+    } on FormatException catch (err) {
+      _snack(err.message);
+    } catch (err) {
+      _snack('تعذر الاستيراد: $err');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _confirmRemove(BookEntry e) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف الكتاب من المكتبة؟'),
+        content: Text('سيُحذف «${e.title}» من التطبيق فقط، ولا يتأثر الملف الأصلي في جوالك.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await widget.library.removeImported(e);
+      _refresh();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('مكتبتي')),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _busy ? null : _import,
+        icon: const Icon(Icons.file_open_outlined),
+        label: const Text('إضافة كتاب من الجوال'),
+      ),
+      body: Stack(
+        children: [
+          FutureBuilder<List<BookEntry>>(
+            future: _books,
+            builder: (ctx, snap) {
+              if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+              final books = snap.data!;
+              return ListView.separated(
+                padding: const EdgeInsets.only(bottom: 96, top: 8),
+                itemCount: books.length,
+                separatorBuilder: (_, __) => const Divider(height: 1, indent: 72),
+                itemBuilder: (ctx, i) {
+                  final e = books[i];
+                  final last = widget.storage.loadLastPosition(e.bookId);
+                  final source = switch (e.source) {
+                    BookSource.imported => 'مضاف من الجوال',
+                    BookSource.asset => 'مدمج في التطبيق',
+                    BookSource.sample => 'كتاب تجريبي',
+                  };
+                  return ListTile(
+                    leading: const CircleAvatar(child: Icon(Icons.menu_book_outlined)),
+                    title: Text(e.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(last == null ? source : '$source · وصلت إلى صفحة ${last.page}'),
+                    onTap: _busy ? null : () => _open(e),
+                    onLongPress: e.source == BookSource.imported ? () => _confirmRemove(e) : null,
+                  );
+                },
+              );
+            },
+          ),
+          if (_busy) const LinearProgressIndicator(),
+        ],
+      ),
+    );
+  }
+}
