@@ -308,7 +308,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         if (r.confirmWord != null && r.confirmWord!.isNotEmpty) book.confirmedWords.add(r.confirmWord!);
         await _afterEdit(r.message ?? 'تم ✓');
       case VerifyKind.replace:
-        book.blocks[i] = b.copyWith(text: r.text, source: r.source, edited: true, lowConfidence: false);
+        book.blocks[i] = b.copyWith(text: r.text, edited: true, lowConfidence: false);
         await _afterEdit('تم حفظ التصحيح ✓');
         setState(() => _highlightIndex = i);
         _highlightTimer?.cancel();
