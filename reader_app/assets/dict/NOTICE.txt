@@ -1,0 +1,3 @@
+ar_50k.txt — Arabic word frequency list from the FrequencyWords project
+by Hermit Dave (https://github.com/hermitdave/FrequencyWords), MIT License,
+built from OpenSubtitles 2018 data (http://opus.nlpl.eu/OpenSubtitles2018.php).

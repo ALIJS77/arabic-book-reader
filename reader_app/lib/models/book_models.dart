@@ -62,19 +62,24 @@ class SourceLine {
   final String text;
   final double x0, y0, x1, y1;
 
-  const SourceLine(this.text, this.x0, this.y0, this.x1, this.y1);
+  /// OCR confidence (0-100) of each word of [text], if known.
+  final List<int>? wc;
+
+  const SourceLine(this.text, this.x0, this.y0, this.x1, this.y1, {this.wc});
 
   factory SourceLine.fromJson(Map<String, dynamic> j) {
     final b = (j['b'] as List).map((e) => (e as num).toDouble()).toList();
-    return SourceLine((j['t'] ?? '').toString(), b[0], b[1], b[2], b[3]);
+    final c = j['c'];
+    return SourceLine((j['t'] ?? '').toString(), b[0], b[1], b[2], b[3],
+        wc: c is List ? c.map((e) => (e as num).toInt()).toList() : null);
   }
 
   Map<String, dynamic> toJson() {
     double r(double v) => (v * 10000).roundToDouble() / 10000;
-    return {'t': text, 'b': [r(x0), r(y0), r(x1), r(y1)]};
+    return {'t': text, 'b': [r(x0), r(y0), r(x1), r(y1)], if (wc != null) 'c': wc};
   }
 
-  SourceLine withText(String t) => SourceLine(t, x0, y0, x1, y1);
+  SourceLine withText(String t, {List<int>? wc}) => SourceLine(t, x0, y0, x1, y1, wc: wc ?? this.wc);
 }
 
 class BookBlock {
@@ -179,15 +184,19 @@ class BookDocument {
   /// Tesseract languages used for this book ("ara" or "ara+eng").
   final String? ocrLang;
 
-  const BookDocument({
+  /// Words the reader confirmed as correct (normalised); never flagged again.
+  final Set<String> confirmedWords;
+
+  BookDocument({
     this.ocrLang,
+    Set<String>? confirmedWords,
     required this.bookId,
     required this.title,
     required this.language,
     required this.totalPages,
     required this.blocks,
     this.pageImagePattern,
-  });
+  }) : confirmedWords = confirmedWords ?? <String>{};
 
   bool get isRtl => const {'ar', 'fa', 'ur', 'he'}.contains(language.toLowerCase().split(RegExp('[-_]')).first);
 
@@ -215,6 +224,7 @@ class BookDocument {
       blocks: blocks,
       pageImagePattern: json['page_image_pattern'] as String?,
       ocrLang: json['ocr_lang'] as String?,
+      confirmedWords: json['confirmed'] is List ? (json['confirmed'] as List).map((e) => e.toString()).toSet() : null,
     );
   }
 
@@ -225,6 +235,7 @@ class BookDocument {
         'total_pages': totalPages,
         if (pageImagePattern != null) 'page_image_pattern': pageImagePattern,
         if (ocrLang != null) 'ocr_lang': ocrLang,
+        if (confirmedWords.isNotEmpty) 'confirmed': confirmedWords.toList(),
         'blocks': blocks.map((b) => b.toJson()).toList(),
       };
 
@@ -300,15 +311,21 @@ class ReaderPreferences {
   final int themeIndex;
   final int fontIndex;
 
-  const ReaderPreferences({this.fontSize = 20, this.lineHeight = 1.8, this.themeIndex = 1, this.fontIndex = 0});
+  /// Underline suspicious words.
+  final bool markSuspicious;
+
+  const ReaderPreferences(
+      {this.fontSize = 20, this.lineHeight = 1.8, this.themeIndex = 1, this.fontIndex = 0, this.markSuspicious = true});
 
   String? get fontFamily => fontFamilies[fontIndex.clamp(0, fontFamilies.length - 1)];
 
   ReaderThemeMode get themeMode =>
       ReaderThemeMode.values[themeIndex.clamp(0, ReaderThemeMode.values.length - 1)];
 
-  ReaderPreferences copyWith({double? fontSize, double? lineHeight, int? themeIndex, int? fontIndex}) =>
+  ReaderPreferences copyWith(
+          {double? fontSize, double? lineHeight, int? themeIndex, int? fontIndex, bool? markSuspicious}) =>
       ReaderPreferences(
+        markSuspicious: markSuspicious ?? this.markSuspicious,
         fontSize: (fontSize ?? this.fontSize).clamp(minFontSize, maxFontSize).toDouble(),
         lineHeight: (lineHeight ?? this.lineHeight).clamp(1.2, 3.0).toDouble(),
         themeIndex: (themeIndex ?? this.themeIndex) % ReaderThemeMode.values.length,
@@ -320,8 +337,15 @@ class ReaderPreferences {
         lineHeight: _asDouble(json['lineHeight'], 1.8),
         themeIndex: _asInt(json['themeIndex'], 1),
         fontIndex: _asInt(json['fontIndex'], 0),
+        markSuspicious: json['markSuspicious'] != false,
       );
 
   Map<String, dynamic> toJson() =>
-      {'fontSize': fontSize, 'lineHeight': lineHeight, 'themeIndex': themeIndex, 'fontIndex': fontIndex};
+      {
+        'fontSize': fontSize,
+        'lineHeight': lineHeight,
+        'themeIndex': themeIndex,
+        'fontIndex': fontIndex,
+        'markSuspicious': markSuspicious,
+      };
 }

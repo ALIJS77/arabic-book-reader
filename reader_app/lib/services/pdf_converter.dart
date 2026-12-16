@@ -26,15 +26,20 @@ class OcrLine {
   final int par;
   final double conf;
 
-  const OcrLine(this.text, this.x0, this.y0, this.x1, this.y1, this.par, this.conf);
+  /// Confidence of each word (same order as the words of [text]).
+  final List<int> wc;
+
+  const OcrLine(this.text, this.x0, this.y0, this.x1, this.y1, this.par, this.conf, {this.wc = const []});
 
   double get height => math.max(1.0, y1 - y0);
 
-  Map<String, dynamic> toJson() => {'t': text, 'b': [x0, y0, x1, y1], 'p': par, 'c': conf};
+  Map<String, dynamic> toJson() => {'t': text, 'b': [x0, y0, x1, y1], 'p': par, 'c': conf, if (wc.isNotEmpty) 'w': wc};
 
   factory OcrLine.fromJson(Map<String, dynamic> j) {
     final b = (j['b'] as List).map((e) => (e as num).toDouble()).toList();
-    return OcrLine(j['t'] as String, b[0], b[1], b[2], b[3], (j['p'] as num).toInt(), (j['c'] as num).toDouble());
+    final w = j['w'];
+    return OcrLine(j['t'] as String, b[0], b[1], b[2], b[3], (j['p'] as num).toInt(), (j['c'] as num).toDouble(),
+        wc: w is List ? w.map((e) => (e as num).toInt()).toList() : const []);
   }
 }
 
@@ -123,6 +128,7 @@ List<OcrLine> parseHocr(String hocr) {
       double.parse(bb.group(4)!),
       par,
       confs.reduce((a, b) => a + b) / confs.length,
+      wc: confs.map((c) => c.round()).toList(),
     ));
   }
   return lines;
@@ -333,7 +339,11 @@ BookDocument buildBook(
     var n = 0;
     List<SourceLine>? src(List<OcrLine> ls) => p.textLayer
         ? null
-        : [for (final l in ls) SourceLine(l.text, l.x0 / p.width, l.y0 / p.height, l.x1 / p.width, l.y1 / p.height)];
+        : [
+            for (final l in ls)
+              SourceLine(l.text, l.x0 / p.width, l.y0 / p.height, l.x1 / p.width, l.y1 / p.height,
+                  wc: l.wc.isEmpty ? null : l.wc)
+          ];
     final (body, foot) = _splitFootnotes(p, medianH);
     for (final para in _paragraphs(body, medianH)) {
       final text = _join(para);

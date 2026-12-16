@@ -5,6 +5,7 @@ import 'package:book_reader/models/book_models.dart';
 import 'package:book_reader/services/book_search.dart';
 import 'package:book_reader/services/page_index.dart';
 import 'package:book_reader/services/pdf_converter.dart';
+import 'package:book_reader/services/word_check.dart';
 
 void main() {
   test('hOCR parsing keeps lines, words, paragraphs and confidence', () {
@@ -94,8 +95,51 @@ void main() {
     expect(back.text.startsWith('السطر الاول المصحح'), true);
   });
 
+  group('word rules', () {
+    final dict = ArabicDictionary.fromFrequencies({'كتاب': 500, 'العلم': 300, 'في': 900, 'هذا': 800, 'من': 900});
+    BookDocument bookWith(String line, List<int> wc) {
+      final page = OcrPage(1, 1000, 2000, [OcrLine(line, 100, 300, 900, 340, 1, 90, wc: wc)]);
+      return buildBook([page], bookId: 'w', title: 't', totalPages: 1);
+    }
+
+    test('dot error is suspicious and gets the right suggestion; correct words are not', () {
+      final book = bookWith('هذا كناب في العلم', [96, 90, 96, 96]);
+      final c = WordChecker(dict, book);
+      expect(c.isSuspicious('كناب', 90), true);
+      expect(c.suggestions('كناب').first, 'كتاب');
+      expect(c.isSuspicious('كتاب', 90), false);
+      expect(c.isSuspicious('والكتاب', 90), false); // prefix + known word
+      expect(c.isSuspicious('كتابx', 99), true); // mixed Arabic + Latin
+      expect(c.isSuspicious('العلم', 40), true); // low confidence
+      book.confirmedWords.add('كناب');
+      expect(c.isSuspicious('كناب', 40), false); // rule 1: confirmed
+    });
+
+    test('page merge changes only suspicious words', () {
+      final book = bookWith('هذا كناب في العلم', [96, 70, 96, 96]);
+      final c = WordChecker(dict, book);
+      // The fresh reading differs in TWO words: a suspicious one and a correct one.
+      final fresh = OcrPage(1, 2000, 4000, [OcrLine('هدا كتاب في العلم', 200, 600, 1800, 680, 1, 95, wc: [60, 95, 96, 96])]);
+      final changes = planPageMerge(book, 1, fresh, c);
+      expect(changes.length, 1);
+      expect(changes.single.token.text, 'كناب');
+      expect(changes.single.newWord, 'كتاب');
+      applyChanges(book, changes);
+      expect(book.blocks.single.text, 'هذا كتاب في العلم'); // «هذا» untouched
+    });
+
+    test('replacing a word keeps punctuation and marks it trusted', () {
+      final book = bookWith('قال: «كناب»، ثم', [96, 60, 96]);
+      final b = book.blocks.single;
+      final t = tokenize(b)[1];
+      final nb = replaceWord(b, t, 'كتاب');
+      expect(nb.text, 'قال: «كتاب»، ثم');
+      expect(tokenize(nb)[1].conf, 100);
+    });
+  });
+
   test('page image pattern', () {
-    const b = BookDocument(
+    final b = BookDocument(
         bookId: 'b', title: 't', language: 'ar', totalPages: 1, blocks: [],
         pageImagePattern: 'pages/page_{page:04d}.jpg');
     expect(b.pageImagePath(7), 'assets/pages/page_0007.jpg');

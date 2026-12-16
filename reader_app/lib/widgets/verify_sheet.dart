@@ -4,31 +4,41 @@ import 'package:flutter/material.dart';
 
 import '../models/book_models.dart';
 import '../services/page_source.dart';
+import '../services/word_check.dart';
 
-enum VerifyKind { replace, changeType, recheckPage, original, copy, bookmark }
+enum VerifyKind { updateBlock, replace, changeType, recheckPage, original, copy, bookmark }
 
 class VerifyResult {
   final VerifyKind kind;
-  final String? text;
-  final List<SourceLine>? source;
+  final String? text; // manual edit of the whole paragraph
+  final BookBlock? block; // updated block (word replaced / confirmed)
+  final String? confirmWord; // normalised word confirmed as correct
   final BookBlockType? type;
-  const VerifyResult(this.kind, {this.text, this.source, this.type});
+  final String? message;
+  const VerifyResult(this.kind, {this.text, this.block, this.confirmWord, this.type, this.message});
 }
 
-/// Long-press panel: compare a word/line with the original scan, re-read it,
-/// or fix it by hand.
+/// Long-press panel: compare a word with the original scan, get suggestions,
+/// re-read it, confirm it, or fix it by hand.
 Future<VerifyResult?> showVerifySheet(
   BuildContext context, {
   required BookBlock block,
   required int? charOffset,
   required PageSource? source,
+  required WordChecker? checker,
   String ocrLang = 'ara',
 }) {
   return showModalBottomSheet<VerifyResult>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (ctx) => _VerifySheet(block: block, charOffset: charOffset, source: source, ocrLang: ocrLang),
+    builder: (ctx) => _VerifySheet(
+      block: block,
+      charOffset: charOffset,
+      source: source,
+      checker: checker,
+      ocrLang: ocrLang,
+    ),
   );
 }
 
@@ -39,8 +49,15 @@ class _VerifySheet extends StatefulWidget {
   final BookBlock block;
   final int? charOffset;
   final PageSource? source;
+  final WordChecker? checker;
   final String ocrLang;
-  const _VerifySheet({required this.block, required this.charOffset, required this.source, required this.ocrLang});
+  const _VerifySheet({
+    required this.block,
+    required this.charOffset,
+    required this.source,
+    required this.checker,
+    required this.ocrLang,
+  });
 
   @override
   State<_VerifySheet> createState() => _VerifySheetState();
@@ -48,11 +65,12 @@ class _VerifySheet extends StatefulWidget {
 
 class _VerifySheetState extends State<_VerifySheet> {
   late final List<(int, int)>? _ranges = widget.block.lineRanges();
-  int? _line; // index of the source line under the finger
-  (int, int)? _word; // word range in block text
+  late final List<WordToken> _tokens = tokenize(widget.block);
+  WordToken? _token; // the word under the finger
+  int? _line;
   bool _showParagraph = false;
   bool _rereading = false;
-  List<String>? _options;
+  List<String>? _ocrAlternatives;
   String? _error;
 
   BookBlock get b => widget.block;
@@ -61,46 +79,62 @@ class _VerifySheetState extends State<_VerifySheet> {
   void initState() {
     super.initState();
     final off = widget.charOffset;
-    if (off != null && b.text.isNotEmpty) {
-      var i = off.clamp(0, b.text.length - 1);
-      if (b.text[i].trim().isEmpty && i > 0) i--;
-      var s = i, e = i;
-      while (s > 0 && b.text[s - 1].trim().isNotEmpty) {
-        s--;
-      }
-      while (e < b.text.length && b.text[e].trim().isNotEmpty) {
-        e++;
-      }
-      if (e > s) _word = (s, e);
-      final r = _ranges;
-      if (r != null) {
-        // The line containing the offset (or the last line starting before it).
+    if (off != null && _tokens.isNotEmpty) {
+      _token = _tokens.firstWhere(
+        (t) => off >= t.start && off < t.end,
+        orElse: () => _tokens.lastWhere((t) => t.start <= off, orElse: () => _tokens.first),
+      );
+    }
+    final r = _ranges;
+    if (r != null) {
+      _line = _token?.line;
+      if (_line == null) {
         var k = 0;
         for (var j = 0; j < r.length; j++) {
-          if (r[j].$1 <= i) k = j;
+          if (r[j].$1 <= (off ?? 0)) k = j;
         }
         _line = k;
       }
-    } else if (_ranges != null) {
-      _line = 0;
     }
   }
 
-  String get _wordText => _word == null ? '' : b.text.substring(_word!.$1, _word!.$2);
+  String get _word {
+    final t = _token;
+    if (t == null) return '';
+    final (s, e) = t.core;
+    return b.text.substring(s, e);
+  }
+
+  bool get _suspicious => _token != null && (widget.checker?.isSuspicious(_token!.text, _token!.conf) ?? false);
 
   Future<void> _rereadLine() async {
     final src = widget.source;
     final li = _line;
+    final t = _token;
     if (src == null || li == null || b.source == null) return;
     setState(() {
       _rereading = true;
       _error = null;
-      _options = null;
+      _ocrAlternatives = null;
     });
     try {
-      final opts = await Rereader.rereadLine(src, b.page, b.source![li], lang: widget.ocrLang);
+      final options = await Rereader.rereadLine(src, b.page, b.source![li], lang: widget.ocrLang);
+      // Rule 3: keep only the alternatives for THIS word, found by aligning
+      // each new reading of the line with the current one.
+      final alts = <String>[];
+      if (t != null && t.wordInLine != null) {
+        final oldWords = b.source![li].text.split(' ').map(normWord).toList();
+        for (final o in options) {
+          final newWords = o.split(' ');
+          for (final (oi, ni) in alignSubstitutions(oldWords, newWords.map(normWord).toList())) {
+            if (oi != t.wordInLine) continue;
+            final core = newWords[ni].replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '');
+            if (core.isNotEmpty && normWord(core) != normWord(_word) && !alts.contains(core)) alts.add(core);
+          }
+        }
+      }
       if (!mounted) return;
-      setState(() => _options = opts);
+      setState(() => _ocrAlternatives = alts);
     } catch (e) {
       if (mounted) setState(() => _error = 'تعذرت إعادة القراءة: $e');
     } finally {
@@ -108,18 +142,33 @@ class _VerifySheetState extends State<_VerifySheet> {
     }
   }
 
-  void _applyLine(String newLine) {
-    final li = _line!, r = _ranges!;
-    final (s, e) = r[li];
-    final text = b.text.replaceRange(s, e, newLine);
-    final src = [...b.source!];
-    src[li] = src[li].withText(newLine);
-    Navigator.pop(context, VerifyResult(VerifyKind.replace, text: text, source: src));
+  void _useWord(String w) {
+    Navigator.pop(
+      context,
+      VerifyResult(VerifyKind.updateBlock, block: replaceWord(b, _token!, w), message: 'تم تصحيح «$_word» إلى «$w» ✓'),
+    );
+  }
+
+  void _confirm() {
+    final t = _token!;
+    Navigator.pop(
+      context,
+      VerifyResult(
+        VerifyKind.updateBlock,
+        block: trustWord(b, t),
+        confirmWord: normWord(t.text),
+        message: 'تم: «$_word» صحيحة ولن تتغير',
+      ),
+    );
   }
 
   Future<void> _manualEdit() async {
     final c = TextEditingController(text: b.text);
-    if (_word != null) c.selection = TextSelection(baseOffset: _word!.$1, extentOffset: _word!.$2);
+    final t = _token;
+    if (t != null) {
+      final (s, e) = t.core;
+      c.selection = TextSelection(baseOffset: s, extentOffset: e);
+    }
     final text = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -172,15 +221,30 @@ class _VerifySheetState extends State<_VerifySheet> {
   }
 
   Widget _highlighted(String text, int base, TextStyle style, Color hl) {
-    final w = _word;
-    if (w == null || w.$1 < base || w.$2 > base + text.length) return Text(text, style: style);
-    final s = w.$1 - base, e = w.$2 - base;
+    final t = _token;
+    if (t == null) return Text(text, style: style);
+    final (ws, we) = t.core;
+    if (ws < base || we > base + text.length) return Text(text, style: style);
+    final s = ws - base, e = we - base;
     return Text.rich(TextSpan(style: style, children: [
       TextSpan(text: text.substring(0, s)),
       TextSpan(text: text.substring(s, e), style: TextStyle(backgroundColor: hl, fontWeight: FontWeight.bold)),
       TextSpan(text: text.substring(e)),
     ]));
   }
+
+  Widget _chips(List<String> words) => Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          for (final w in words)
+            ActionChip(
+              avatar: const Icon(Icons.swap_horiz, size: 18),
+              label: Text(w, style: const TextStyle(fontSize: 18)),
+              onPressed: () => _useWord(w),
+            ),
+        ],
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -189,6 +253,8 @@ class _VerifySheetState extends State<_VerifySheet> {
     final hasLines = _line != null && b.source != null && src != null;
     final hl = Colors.amber.withValues(alpha: 0.45);
     final textStyle = theme.textTheme.bodyLarge!.copyWith(height: 1.8);
+    final t = _token;
+    final suggestions = t == null || widget.checker == null ? const <String>[] : widget.checker!.suggestions(_word);
 
     final current = hasLines && !_showParagraph
         ? _highlighted(b.text.substring(_ranges![_line!].$1, _ranges![_line!].$2), _ranges![_line!].$1, textStyle, hl)
@@ -200,9 +266,21 @@ class _VerifySheetState extends State<_VerifySheet> {
         shrinkWrap: true,
         padding: EdgeInsets.fromLTRB(16, 0, 16, 16 + MediaQuery.paddingOf(context).bottom),
         children: [
-          Text(
-            _word == null ? 'تدقيق النص – صفحة ${b.page}' : 'تدقيق «$_wordText» – صفحة ${b.page}',
-            style: theme.textTheme.titleMedium,
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  t == null ? 'تدقيق النص – صفحة ${b.page}' : 'تدقيق «$_word» – صفحة ${b.page}',
+                  style: theme.textTheme.titleMedium,
+                ),
+              ),
+              if (t != null)
+                Chip(
+                  visualDensity: VisualDensity.compact,
+                  avatar: Icon(_suspicious ? Icons.help_outline : Icons.check, size: 16),
+                  label: Text(_suspicious ? 'مشكوك فيها' : 'تبدو سليمة'),
+                ),
+            ],
           ),
           const SizedBox(height: 12),
 
@@ -238,8 +316,7 @@ class _VerifySheetState extends State<_VerifySheet> {
               label: Text('قارن مع الصفحة الأصلية ${b.page}'),
             )
           else
-            Text('لا توجد صورة أصلية لهذا الكتاب للمقارنة، لكن يمكنك التعديل يدوياً.',
-                style: theme.textTheme.bodySmall),
+            Text('لا توجد صورة أصلية لهذا الكتاب للمقارنة، لكن يمكنك التعديل يدوياً.', style: theme.textTheme.bodySmall),
           const SizedBox(height: 12),
 
           // ---- Current text
@@ -255,47 +332,71 @@ class _VerifySheetState extends State<_VerifySheet> {
           ),
           const SizedBox(height: 12),
 
-          // ---- Re-read options
-          if (_rereading)
-            const Padding(
-              padding: EdgeInsets.all(12),
-              child: Row(children: [
-                SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
-                SizedBox(width: 12),
-                Text('جارٍ إعادة قراءة السطر بتركيز…'),
-              ]),
-            ),
-          if (_error != null) Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
-          if (_options != null) ...[
-            Text(_options!.isEmpty ? 'لم أستطع قراءة السطر بشكل مختلف.' : 'اختر القراءة الصحيحة:',
-                style: theme.textTheme.labelLarge),
-            for (final o in _options!)
-              Card(
-                margin: const EdgeInsets.symmetric(vertical: 4),
-                child: ListTile(
-                  title: Text(o, style: textStyle),
-                  trailing: o == b.text.substring(_ranges![_line!].$1, _ranges![_line!].$2)
-                      ? const Text('(الحالي)')
-                      : const Icon(Icons.check_circle_outline),
-                  onTap: () => _applyLine(o),
-                ),
+          // ---- Word helper
+          if (t != null) ...[
+            if (suggestions.isNotEmpty) ...[
+              Text('اقتراحات القاموس لـ «$_word»:', style: theme.textTheme.labelLarge),
+              const SizedBox(height: 6),
+              _chips(suggestions),
+              const SizedBox(height: 12),
+            ],
+            if (_rereading)
+              const Padding(
+                padding: EdgeInsets.all(12),
+                child: Row(children: [
+                  SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                  SizedBox(width: 12),
+                  Text('أعيد قراءة السطر بتركيز…'),
+                ]),
               ),
+            if (_error != null) Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
+            if (_ocrAlternatives != null) ...[
+              Text(
+                _ocrAlternatives!.isEmpty ? 'إعادة القراءة قرأت الكلمة بنفس الشكل «$_word».' : 'إعادة القراءة اقترحت:',
+                style: theme.textTheme.labelLarge,
+              ),
+              const SizedBox(height: 6),
+              if (_ocrAlternatives!.isNotEmpty) _chips(_ocrAlternatives!),
+              const SizedBox(height: 12),
+            ],
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _confirm,
+                    icon: const Icon(Icons.verified_outlined),
+                    label: const Text('الكلمة صحيحة'),
+                  ),
+                ),
+                if (hasLines && !_rereading) ...[
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      onPressed: _rereadLine,
+                      icon: const Icon(Icons.center_focus_strong),
+                      label: const Text('أعد قراءتها'),
+                    ),
+                  ),
+                ],
+              ],
+            ),
             const SizedBox(height: 8),
           ],
 
-          // ---- Actions
-          if (hasLines && !_rereading)
-            FilledButton.icon(
-              onPressed: _rereadLine,
-              icon: const Icon(Icons.center_focus_strong),
-              label: const Text('أعد قراءة السطر بتركيز'),
-            ),
-          const SizedBox(height: 8),
+          // ---- Other actions
           OutlinedButton.icon(
             onPressed: _manualEdit,
             icon: const Icon(Icons.edit_outlined),
             label: const Text('تعديل يدوي'),
           ),
+          if (src != null) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () => Navigator.pop(context, const VerifyResult(VerifyKind.recheckPage)),
+              icon: const Icon(Icons.document_scanner_outlined),
+              label: Text('دقّق الصفحة ${b.page} (يغيّر المشكوك فيه فقط)'),
+            ),
+          ],
           if (b.type == BookBlockType.heading || b.type == BookBlockType.paragraph) ...[
             const SizedBox(height: 8),
             OutlinedButton.icon(
@@ -310,21 +411,13 @@ class _VerifySheetState extends State<_VerifySheet> {
               label: Text(b.type == BookBlockType.heading ? 'اجعلها فقرة عادية (بدون عريض ولون)' : 'اجعلها عنواناً'),
             ),
           ],
-          if (src != null) ...[
+          if (hasLines) ...[
             const SizedBox(height: 8),
             OutlinedButton.icon(
-              onPressed: () => Navigator.pop(context, const VerifyResult(VerifyKind.recheckPage)),
-              icon: const Icon(Icons.document_scanner_outlined),
-              label: Text('أعد قراءة الصفحة ${b.page} كاملة'),
+              onPressed: () => Navigator.pop(context, const VerifyResult(VerifyKind.original)),
+              icon: const Icon(Icons.image_search_outlined),
+              label: const Text('عرض الصفحة الأصلية كاملة'),
             ),
-            if (hasLines) ...[
-              const SizedBox(height: 8),
-              OutlinedButton.icon(
-                onPressed: () => Navigator.pop(context, const VerifyResult(VerifyKind.original)),
-                icon: const Icon(Icons.image_search_outlined),
-                label: const Text('عرض الصفحة الأصلية كاملة'),
-              ),
-            ],
           ],
           const Divider(height: 24),
           Row(

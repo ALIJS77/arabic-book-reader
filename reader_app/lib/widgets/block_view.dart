@@ -30,7 +30,11 @@ class BlockView extends StatelessWidget {
   /// Long-press on the text: receives the character offset under the finger.
   final void Function(int offset)? onLongPressAt;
 
+  /// Ranges of suspicious words to underline (dotted orange).
+  final List<(int, int)>? suspicious;
+
   const BlockView({
+    this.suspicious,
     this.isFirstFootnote = false,
     this.onLongPressAt,
     super.key,
@@ -40,6 +44,30 @@ class BlockView extends StatelessWidget {
     required this.bookRtl,
     this.highlighted = false,
   });
+
+  Text _txt(String text, {bool softWrap = true, TextDirection? textDirection, TextAlign? textAlign, TextStyle? style}) {
+    final sus = suspicious;
+    if (sus == null || sus.isEmpty) {
+      return Text(text, softWrap: softWrap, textDirection: textDirection, textAlign: textAlign, style: style);
+    }
+    final mark = TextStyle(
+      decoration: TextDecoration.underline,
+      decorationStyle: TextDecorationStyle.dotted,
+      decorationColor: Colors.deepOrange,
+      decorationThickness: 2.5,
+    );
+    final spans = <TextSpan>[];
+    var pos = 0;
+    for (final (s, e) in sus) {
+      if (s < pos || e > text.length || e <= s) continue;
+      if (s > pos) spans.add(TextSpan(text: text.substring(pos, s)));
+      spans.add(TextSpan(text: text.substring(s, e), style: mark));
+      pos = e;
+    }
+    if (pos < text.length) spans.add(TextSpan(text: text.substring(pos)));
+    return Text.rich(TextSpan(children: spans),
+        softWrap: softWrap, textDirection: textDirection, textAlign: textAlign, style: style);
+  }
 
   Widget _t(Text t) => onLongPressAt == null ? t : PressableText(onLongPressAt: onLongPressAt!, child: t);
 
@@ -60,7 +88,7 @@ class BlockView extends StatelessWidget {
       case BookBlockType.heading:
         child = Padding(
           padding: const EdgeInsets.only(top: 22, bottom: 10),
-          child: _t(Text(
+          child: _t(_txt(
             block.text,
             softWrap: true,
             textDirection: dir,
@@ -77,13 +105,13 @@ class BlockView extends StatelessWidget {
       case BookBlockType.listItem:
         child = Padding(
           padding: const EdgeInsetsDirectional.only(start: 14, top: 4, bottom: 6),
-          child: _t(Text(block.text, softWrap: true, textDirection: dir, style: base)),
+          child: _t(_txt(block.text, softWrap: true, textDirection: dir, style: base)),
         );
         break;
       case BookBlockType.caption:
         child = Padding(
           padding: const EdgeInsets.symmetric(vertical: 8),
-          child: _t(Text(
+          child: _t(_txt(
             block.text,
             softWrap: true,
             textDirection: dir,
@@ -104,7 +132,7 @@ class BlockView extends StatelessWidget {
                   padding: const EdgeInsets.only(bottom: 6, top: 4),
                   child: SizedBox(width: 90, child: Divider(color: palette.secondary, thickness: 1, height: 1)),
                 ),
-              _t(Text(
+              _t(_txt(
                 block.text,
                 softWrap: true,
                 textDirection: dir,
@@ -120,7 +148,7 @@ class BlockView extends StatelessWidget {
       case BookBlockType.pageMarker:
         child = Padding(
           padding: const EdgeInsets.only(bottom: 14),
-          child: _t(Text(
+          child: _t(_txt(
             block.text,
             softWrap: true,
             textDirection: dir,

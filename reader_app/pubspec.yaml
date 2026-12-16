@@ -32,6 +32,7 @@ flutter:
   assets:
     - assets/books/
     - assets/pages/
+    - assets/dict/
     - assets/tessdata_config.json
     - assets/tessdata/
   fonts:

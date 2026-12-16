@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../models/book_models.dart';
 import '../services/page_index.dart';
 import '../services/page_source.dart';
+import '../services/word_check.dart';
 import '../services/reader_storage_service.dart';
 import '../theme/reader_theme.dart';
 import '../widgets/block_view.dart';
@@ -33,6 +34,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   late PageIndex _index = PageIndex(widget.book);
   late final PageSource? _pageSource = PageSource.forBook(widget.book);
+
+  /// Dictionary + rules for suspicious words (loads in the background).
+  WordChecker? _checker;
+  final Map<int, List<(int, int)>> _suspCache = {};
   final ScrollController _scroll = ScrollController();
   final GlobalKey _viewportKey = GlobalKey();
 
@@ -76,6 +81,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _activeIndex = lastIndex ?? 0;
     _currentPage = ValueNotifier(book.blocks.isEmpty ? 1 : book.blocks[_activeIndex].page);
     _scroll.addListener(_onScroll);
+    ArabicDictionary.load().then((dict) {
+      if (!mounted) return;
+      setState(() {
+        _checker = WordChecker(dict, book);
+        _suspCache.clear();
+      });
+    });
 
     // Auto-resume where the reader stopped last time.
     if (lastIndex != null && lastIndex > 0) {
@@ -288,9 +300,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final b = book.blocks[i];
     if (b.type == BookBlockType.pageMarker) return;
     final r = await showVerifySheet(_ctx,
-        block: b, charOffset: offset, source: _pageSource, ocrLang: book.ocrLang ?? 'ara+eng');
+        block: b, charOffset: offset, source: _pageSource, checker: _checker, ocrLang: book.ocrLang ?? 'ara+eng');
     if (r == null || !mounted) return;
     switch (r.kind) {
+      case VerifyKind.updateBlock:
+        book.blocks[i] = r.block!;
+        if (r.confirmWord != null && r.confirmWord!.isNotEmpty) book.confirmedWords.add(r.confirmWord!);
+        await _afterEdit(r.message ?? 'تم ✓');
       case VerifyKind.replace:
         book.blocks[i] = b.copyWith(text: r.text, source: r.source, edited: true, lowConfidence: false);
         await _afterEdit('تم حفظ التصحيح ✓');
@@ -318,6 +334,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     setState(() {
       _index = PageIndex(book);
       _computeFootnoteFlags();
+      _suspCache.clear();
       _activeIndex = _activeIndex.clamp(0, book.blocks.length - 1);
     });
     try {
@@ -328,7 +345,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     }
   }
 
-  /// Re-reads a whole page at higher resolution, previews it, then replaces it.
+  /// Re-reads a page at higher resolution and, following the rules, proposes
+  /// changes for suspicious words only. Nothing changes without approval.
   Future<void> _recheckPage(int page) async {
     final src = _pageSource;
     if (src == null) return;
@@ -342,22 +360,77 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           content: Row(children: [
             const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
             const SizedBox(width: 16),
-            Expanded(child: Text('جارٍ إعادة قراءة الصفحة $page بدقة أعلى…')),
+            Expanded(child: Text('أدقّق الصفحة $page بدقة أعلى…')),
           ]),
         ),
       ),
     );
-    List<BookBlock> fresh;
+    final lang = book.ocrLang ?? 'ara+eng';
+    final hasPositions = book.blocks.any((b) => b.page == page && b.source != null);
+    List<WordChange>? changes;
+    List<BookBlock>? fullPage;
     try {
-      final ocr = await Rereader.rereadPage(src, page, lang: book.ocrLang ?? 'ara+eng');
-      fresh = await Rereader.blocksForPage(book, ocr);
+      final checker = _checker ?? WordChecker(await ArabicDictionary.load(), book);
+      _checker ??= checker;
+      final fresh = await Rereader.rereadPage(src, page, lang: lang);
+      if (hasPositions) {
+        changes = planPageMerge(book, page, fresh, checker);
+      } else {
+        fullPage = await Rereader.blocksForPage(book, fresh);
+      }
     } catch (e) {
       nav.pop();
-      _toast('تعذرت إعادة القراءة: $e');
+      _toast('تعذر التدقيق: $e');
       return;
     }
     nav.pop();
     if (!mounted) return;
+
+    if (changes != null) {
+      if (changes.isEmpty) {
+        _toast('دققت الصفحة $page: لا توجد كلمات تحتاج تغيير ✓');
+        return;
+      }
+      final apply = await showDialog<bool>(
+        context: _ctx,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setLocal) => AlertDialog(
+            title: Text('تصحيحات مقترحة – صفحة $page'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  const Text('تتغير الكلمات المشكوك فيها فقط. أزل العلامة عن أي كلمة لا تريد تغييرها.',
+                      style: TextStyle(fontSize: 13)),
+                  const SizedBox(height: 8),
+                  for (final c in changes!)
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: c.accepted,
+                      onChanged: (v) => setLocal(() => c.accepted = v ?? false),
+                      title: Text('${c.token.text}  ←  ${c.newWord}', style: const TextStyle(fontSize: 18)),
+                    ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('طبّق المختار')),
+            ],
+          ),
+        ),
+      );
+      if (apply != true || !mounted) return;
+      final n = changes.where((c) => c.accepted).length;
+      applyChanges(book, changes);
+      await _afterEdit('تم تصحيح $n كلمة في الصفحة $page ✓');
+      return;
+    }
+
+    // Pages without word positions (text taken from the PDF itself): whole-page
+    // replacement, clearly asked first.
+    final fresh = fullPage!;
     if (fresh.isEmpty) {
       _toast('لم يُقرأ أي نص من الصفحة $page');
       return;
@@ -369,7 +442,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         content: SizedBox(
           width: double.maxFinite,
           child: SingleChildScrollView(
-            child: Text(fresh.map((b) => b.text).join('\n\n'), style: const TextStyle(height: 1.7)),
+            child: Text(
+              'هذه الصفحة بلا مواقع كلمات، فلا يمكن تغيير المشكوك فيه فقط. هذه القراءة الجديدة كاملة:\n\n'
+              '${fresh.map((b) => b.text).join('\n\n')}',
+              style: const TextStyle(height: 1.7),
+            ),
           ),
         ),
         actions: [
@@ -388,10 +465,79 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       at = blocks.indexWhere((b) => b.page > page);
       if (at < 0) at = blocks.length;
     }
-    blocks.insertAll(at, fresh.map((b) => b.copyWith(edited: true)));
+    blocks.insertAll(at, fresh);
     await _afterEdit('تم تحديث الصفحة $page ✓');
     final idx = _index.indexForPage(page);
     if (idx != null) await _jumpToIndex(idx);
+  }
+
+  /// List of all suspicious words; tapping one opens it for checking.
+  Future<void> _openReview() async {
+    final checker = _checker;
+    if (checker == null) {
+      _toast('القاموس يُحمَّل… حاول بعد ثوانٍ');
+      return;
+    }
+    final items = <(int, WordToken)>[];
+    for (var i = 0; i < book.blocks.length && items.length < 500; i++) {
+      final b = book.blocks[i];
+      if (b.type == BookBlockType.pageMarker || (b.edited && b.lineRanges() == null)) continue;
+      for (final t in tokenize(b)) {
+        if (checker.isSuspicious(t.text, t.conf)) items.add((i, t));
+      }
+    }
+    if (!mounted) return;
+    final chosen = await showModalBottomSheet<(int, WordToken)>(
+      context: _ctx,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => SizedBox(
+        height: MediaQuery.sizeOf(ctx).height * 0.75,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text(
+                items.isEmpty ? 'لا توجد كلمات مشكوك فيها ✓' : 'كلمات مشكوك فيها: ${items.length}${items.length >= 500 ? '+' : ''}',
+                style: Theme.of(ctx).textTheme.titleMedium,
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: ListView.builder(
+                itemCount: items.length,
+                itemBuilder: (ctx, k) {
+                  final (i, t) = items[k];
+                  final sug = checker.suggestions(t.text, max: 2);
+                  return ListTile(
+                    leading: CircleAvatar(child: Text('${book.blocks[i].page}', style: const TextStyle(fontSize: 12))),
+                    title: Text(t.text, style: const TextStyle(fontSize: 18)),
+                    subtitle: Text(sug.isEmpty ? 'ثقة القراءة: ${t.conf}%' : 'ربما: ${sug.join(' أو ')}'),
+                    trailing: const Icon(Icons.chevron_left),
+                    onTap: () => Navigator.pop(ctx, (i, t)),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    final (i, t) = chosen;
+    await _jumpToIndex(i);
+    if (mounted) await _blockActions(i, t.start);
+  }
+
+  void _showRules() {
+    showDialog<void>(
+      context: _ctx,
+      builder: (ctx) => AlertDialog(
+        title: const Text('قواعد التدقيق'),
+        content: SingleChildScrollView(child: Text(checkingRulesText, style: const TextStyle(height: 1.7))),
+        actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('حسناً'))],
+      ),
+    );
   }
 
   void _updatePrefs(ReaderPreferences p, {String? message}) {
@@ -454,6 +600,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                             bookRtl: book.isRtl,
                             highlighted: _highlightIndex == i,
                             isFirstFootnote: _isFirstFootnote[i],
+                            suspicious: (_checker != null && _prefs.markSuspicious)
+                                ? _suspCache.putIfAbsent(i, () => _checker!.suspiciousRanges(book.blocks[i]))
+                                : null,
                             onLongPressAt: (offset) => _blockActions(i, offset),
                           ),
                         ),
@@ -532,9 +681,35 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               case 'jump':
                 _openJumpDialog();
                 break;
+              case 'review':
+                _openReview();
+                break;
+              case 'rules':
+                _showRules();
+                break;
+              case 'mark':
+                final next = _prefs.copyWith(markSuspicious: !_prefs.markSuspicious);
+                setState(() => _prefs = next);
+                widget.storage.savePreferences(book.bookId, next);
+                break;
             }
           },
           itemBuilder: (ctx) => [
+            const PopupMenuItem(
+              value: 'review',
+              child: ListTile(leading: Icon(Icons.spellcheck), title: Text('مراجعة الكلمات المشكوك فيها')),
+            ),
+            PopupMenuItem(
+              value: 'mark',
+              child: ListTile(
+                leading: Icon(_prefs.markSuspicious ? Icons.check_box_outlined : Icons.check_box_outline_blank),
+                title: const Text('تمييز المشكوك فيه بخط'),
+              ),
+            ),
+            const PopupMenuItem(
+              value: 'rules',
+              child: ListTile(leading: Icon(Icons.rule), title: Text('قواعد التدقيق')),
+            ),
             const PopupMenuItem(
               value: 'orig',
               child: ListTile(leading: Icon(Icons.image_search_outlined), title: Text('الصفحة الأصلية (المسح)')),
