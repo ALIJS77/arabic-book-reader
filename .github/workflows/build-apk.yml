@@ -45,6 +45,10 @@ jobs:
           GRADLE_FILE=$(ls android/build.gradle.kts android/build.gradle 2>/dev/null | head -1)
           printf '\nsubprojects {\n    tasks.matching { it.name.startsWith("lintVital") }.configureEach { enabled = false }\n}\n' >> "$GRADLE_FILE"
           tail -5 "$GRADLE_FILE"
+          # Internet access for the in-app update check (release builds need it explicitly)
+          grep -q 'android.permission.INTERNET' android/app/src/main/AndroidManifest.xml || \
+            sed -i '0,/<application/s//<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' android/app/src/main/AndroidManifest.xml
+          grep -n "INTERNET\|android:label" android/app/src/main/AndroidManifest.xml
 
       - name: Use a fixed signing key (so new versions install over old ones)
         run: |
@@ -61,7 +65,11 @@ jobs:
         run: flutter test
 
       - name: Build APK
-        run: flutter build apk --release
+        run: >
+          flutter build apk --release
+          --build-number=${{ github.run_number }}
+          --dart-define=APP_BUILD=${{ github.run_number }}
+          --dart-define=UPDATE_REPO=${{ github.repository }}
 
       - name: Publish to Releases
         uses: softprops/action-gh-release@v2
@@ -69,5 +77,7 @@ jobs:
           tag_name: app-v${{ github.run_number }}
           name: "التطبيق – نسخة ${{ github.run_number }}"
           body: |
+            ${{ github.event.head_commit.message }}
+
             حمّل ملف **app-release.apk** من الأسفل وافتحه على جوالك لتثبيت التطبيق أو تحديثه.
           files: reader_app/build/app/outputs/flutter-apk/app-release.apk

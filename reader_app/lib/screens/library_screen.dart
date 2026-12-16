@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../services/book_library.dart';
 import '../services/reader_storage_service.dart';
+import '../services/update_service.dart';
 import 'reader_screen.dart';
 
 class LibraryScreen extends StatefulWidget {
@@ -17,6 +19,52 @@ class LibraryScreen extends StatefulWidget {
 class _LibraryScreenState extends State<LibraryScreen> {
   late Future<List<BookEntry>> _books = widget.library.listBooks();
   bool _busy = false;
+  bool _checking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Quietly look for a newer version each time the app opens.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkForUpdate(silent: true));
+  }
+
+  Future<void> _checkForUpdate({bool silent = false}) async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    final result = await UpdateService.check();
+    if (!mounted) return;
+    setState(() => _checking = false);
+    final u = result.update;
+    if (u == null) {
+      if (!silent) _snack(result.error ?? 'عندك آخر نسخة ($appBuild) ✓');
+      return;
+    }
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('يوجد تحديث جديد'),
+        content: SingleChildScrollView(
+          child: Text(
+            'نسختك: $appBuild\nالنسخة الجديدة: ${u.build}'
+            '${u.notes.trim().isEmpty ? '' : '\n\n${u.notes.trim()}'}'
+            '\n\nبعد التحميل افتح الملف واضغط «تثبيت». كتبك وعلاماتك تبقى كما هي.',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لاحقاً')),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.system_update),
+            label: const Text('تحديث'),
+          ),
+        ],
+      ),
+    );
+    if (go == true) {
+      final ok = await launchUrl(Uri.parse(u.apkUrl), mode: LaunchMode.externalApplication);
+      if (!ok && mounted) _snack('تعذر فتح رابط التحميل');
+    }
+  }
 
   void _refresh() => setState(() => _books = widget.library.listBooks());
 
@@ -76,7 +124,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('مكتبتي')),
+      appBar: AppBar(
+        title: const Text('مكتبتي'),
+        actions: [
+          IconButton(
+            tooltip: 'التحقق من التحديثات',
+            onPressed: _checking ? null : () => _checkForUpdate(),
+            icon: _checking
+                ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.system_update_alt),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _busy ? null : _import,
         icon: const Icon(Icons.file_open_outlined),
@@ -91,9 +150,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
               final books = snap.data!;
               return ListView.separated(
                 padding: const EdgeInsets.only(bottom: 96, top: 8),
-                itemCount: books.length,
+                itemCount: books.length + 1,
                 separatorBuilder: (_, __) => const Divider(height: 1, indent: 72),
                 itemBuilder: (ctx, i) {
+                  if (i == books.length) {
+                    return Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text('نسخة التطبيق: $appBuild',
+                          textAlign: TextAlign.center, style: Theme.of(ctx).textTheme.bodySmall),
+                    );
+                  }
                   final e = books[i];
                   final last = widget.storage.loadLastPosition(e.bookId);
                   final source = switch (e.source) {
