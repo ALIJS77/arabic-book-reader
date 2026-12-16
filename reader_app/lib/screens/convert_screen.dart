@@ -23,6 +23,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
   final _to = TextEditingController();
   _Stage _stage = _Stage.setup;
   bool _useTextLayer = true;
+  bool _arabicOnly = true;
   int? _pages;
   ConversionProgress? _progress;
   DateTime? _startedAt;
@@ -68,6 +69,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
         bookId: widget.bookId,
         title: _title.text.trim().isEmpty ? widget.suggestedTitle : _title.text.trim(),
         useTextLayer: _useTextLayer,
+        language: _arabicOnly ? 'ara' : 'ara+eng',
         firstPage: int.tryParse(_from.text.trim()),
         lastPage: int.tryParse(_to.text.trim()),
         cancel: _cancel,
@@ -178,6 +180,13 @@ class _ConvertScreenState extends State<ConvertScreen> {
           ],
         ),
         const SizedBox(height: 8),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          value: _arabicOnly,
+          onChanged: (v) => setState(() => _arabicOnly = v),
+          title: const Text('الكتاب عربي فقط'),
+          subtitle: const Text('يمنع تحويل الرموز (مثل ﷺ ﴿ ﴾) إلى حروف إنجليزية. أطفئه إذا كان في الكتاب نصوص إنجليزية.'),
+        ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           value: _useTextLayer,

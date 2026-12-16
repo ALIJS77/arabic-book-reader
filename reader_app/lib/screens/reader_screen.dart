@@ -287,7 +287,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Future<void> _blockActions(int i, [int? offset]) async {
     final b = book.blocks[i];
     if (b.type == BookBlockType.pageMarker) return;
-    final r = await showVerifySheet(_ctx, block: b, charOffset: offset, source: _pageSource);
+    final r = await showVerifySheet(_ctx,
+        block: b, charOffset: offset, source: _pageSource, ocrLang: book.ocrLang ?? 'ara+eng');
     if (r == null || !mounted) return;
     switch (r.kind) {
       case VerifyKind.replace:
@@ -298,6 +299,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         _highlightTimer = Timer(const Duration(milliseconds: 1400), () {
           if (mounted) setState(() => _highlightIndex = null);
         });
+      case VerifyKind.changeType:
+        book.blocks[i] = b.copyWith(type: r.type, edited: true);
+        await _afterEdit(r.type == BookBlockType.heading ? 'صارت عنواناً' : 'صارت فقرة عادية ✓');
       case VerifyKind.recheckPage:
         await _recheckPage(b.page);
       case VerifyKind.original:
@@ -345,7 +349,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     );
     List<BookBlock> fresh;
     try {
-      final ocr = await Rereader.rereadPage(src, page);
+      final ocr = await Rereader.rereadPage(src, page, lang: book.ocrLang ?? 'ara+eng');
       fresh = await Rereader.blocksForPage(book, ocr);
     } catch (e) {
       nav.pop();

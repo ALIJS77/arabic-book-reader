@@ -293,7 +293,12 @@ BookBlockType _classify(List<OcrLine> lines, String text, double medianH) {
   final avgH = lines.map((l) => l.height).reduce((a, b) => a + b) / lines.length;
   final few = lines.length <= 2;
   if (_captionRe.hasMatch(text) && text.length <= 160) return BookBlockType.caption;
-  if (few && ((avgH >= medianH * 1.3 && text.length <= 60) || (_headingWords.hasMatch(text) && text.length <= 90))) {
+  // Headings must be clearly bigger and short, or a short chapter title
+  // ("الفصل الأول…") that is not a sentence. Bigger-printed verses or emphasised
+  // sentences stay normal paragraphs.
+  final clearlyBigger = avgH >= medianH * 1.45 && text.length <= 50 && lines.length == 1;
+  final chapterTitle = _headingWords.hasMatch(text) && text.length <= 45 && !_sentenceEnd.hasMatch(text) && avgH >= medianH * 0.95;
+  if (few && (clearlyBigger || chapterTitle)) {
     return BookBlockType.heading;
   }
   if (_listRe.hasMatch(text)) return BookBlockType.listItem;
@@ -306,6 +311,7 @@ BookDocument buildBook(
   required String title,
   required int totalPages,
   String? pageImagePattern,
+  String? ocrLang,
 }) {
   final (pages, printed) = cleanPages(raw);
   final medianH = _median(pages.expand((p) => p.lines.map((l) => l.height)));
@@ -371,17 +377,19 @@ BookDocument buildBook(
     totalPages: totalPages,
     blocks: blocks,
     pageImagePattern: pageImagePattern,
+    ocrLang: ocrLang,
   );
 }
 
 // ----------------------------------------------------------------- converter
-class PdfConverter {
-  static const _ocrConfig = OCRConfig(
-    language: 'ara+eng',
-    engine: OCREngine.tesseract,
-    options: {'tessedit_pageseg_mode': '3', 'preserve_interword_spaces': '1'},
-  );
+/// Shared Tesseract settings.
+OCRConfig ocrConfig(String lang, String psm) => OCRConfig(
+      language: lang,
+      engine: OCREngine.tesseract,
+      options: {'tessedit_pageseg_mode': psm, 'preserve_interword_spaces': '1'},
+    );
 
+class PdfConverter {
   /// Pixel width pages are rendered at for OCR (≈ 250-300 dpi for book pages).
   static const double renderWidth = 1800;
 
@@ -413,12 +421,22 @@ class PdfConverter {
     required String bookId,
     required String title,
     bool useTextLayer = true,
+    String language = 'ara',
     int? firstPage,
     int? lastPage,
     required void Function(ConversionProgress) onProgress,
     required CancelFlag cancel,
   }) async {
     final cache = await _cacheDir(bookId);
+    // Cached pages read with another language setting are redone.
+    final meta = File('${cache.path}/meta.txt');
+    final oldLang = await meta.exists() ? (await meta.readAsString()).trim() : null;
+    if (oldLang != language) {
+      for (final f in cache.listSync().whereType<File>()) {
+        if (f.path.endsWith('.json')) await f.delete();
+      }
+      await meta.writeAsString(language);
+    }
     final tmpPng = File('${(await getTemporaryDirectory()).path}/ocr_page.png');
     final doc = await PdfDocument.openFile(pdfPath);
     try {
@@ -463,7 +481,7 @@ class PdfConverter {
             final iw = img.width.toDouble(), ih = img.height.toDouble();
             img.dispose();
             await tmpPng.writeAsBytes(png!.buffer.asUint8List(), flush: true);
-            final hocr = await TesseractOcr.extractHocr(tmpPng.path, config: _ocrConfig);
+            final hocr = await TesseractOcr.extractHocr(tmpPng.path, config: ocrConfig(language, '3'));
             result = OcrPage(pno, iw, ih, parseHocr(hocr));
           }
         }
@@ -471,7 +489,8 @@ class PdfConverter {
         results.add(result);
         onProgress(ConversionProgress(pno - from + 1, count, cached));
       }
-      return buildBook(results, bookId: bookId, title: title, totalPages: total, pageImagePattern: 'pdf:$pdfPath');
+      return buildBook(results,
+          bookId: bookId, title: title, totalPages: total, pageImagePattern: 'pdf:$pdfPath', ocrLang: language);
     } finally {
       await doc.dispose();
       try {

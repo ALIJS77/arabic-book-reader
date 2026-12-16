@@ -10,7 +10,6 @@ import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdfrx/pdfrx.dart';
-import 'package:tesseract_ocr/ocr_engine_config.dart';
 import 'package:tesseract_ocr/tesseract_ocr.dart';
 
 import '../models/book_models.dart';
@@ -139,16 +138,12 @@ ui.Rect regionFor(List<SourceLine> lines) {
 }
 
 class Rereader {
-  static Future<String> _ocr(ui.Image img, {required String psm, bool hocr = false}) async {
+  static Future<String> _ocr(ui.Image img, {required String psm, required String lang, bool hocr = false}) async {
     final png = await img.toByteData(format: ui.ImageByteFormat.png);
     final f = File('${(await getTemporaryDirectory()).path}/reread_${DateTime.now().microsecondsSinceEpoch}.png');
     await f.writeAsBytes(png!.buffer.asUint8List(), flush: true);
     try {
-      final cfg = OCRConfig(
-        language: 'ara+eng',
-        engine: OCREngine.tesseract,
-        options: {'tessedit_pageseg_mode': psm, 'preserve_interword_spaces': '1'},
-      );
+      final cfg = ocrConfig(lang, psm);
       return hocr ? await TesseractOcr.extractHocr(f.path, config: cfg) : await TesseractOcr.extractText(f.path, config: cfg);
     } finally {
       try {
@@ -161,7 +156,7 @@ class Rereader {
 
   /// Reads one line again, focused and at several sizes. Returns distinct
   /// readings (best guess first).
-  static Future<List<String>> rereadLine(PageSource src, int page, SourceLine line) async {
+  static Future<List<String>> rereadLine(PageSource src, int page, SourceLine line, {String lang = 'ara'}) async {
     final region = regionFor([line]);
     final aspect = await src.aspect(page);
     final regionAspect = (region.height * aspect) / region.width; // height/width in pixels
@@ -173,7 +168,7 @@ class Rereader {
       final img = await src.render(page, region: region, width: width.clamp(300, 5000).toDouble());
       if (img == null) continue;
       try {
-        final t = _clean(await _ocr(img, psm: psm));
+        final t = _clean(await _ocr(img, psm: psm, lang: lang));
         if (t.isNotEmpty && !out.contains(t)) out.add(t);
       } finally {
         img.dispose();
@@ -183,12 +178,12 @@ class Rereader {
   }
 
   /// Reads a whole page again at a higher resolution.
-  static Future<OcrPage> rereadPage(PageSource src, int page) async {
+  static Future<OcrPage> rereadPage(PageSource src, int page, {String lang = 'ara'}) async {
     final img = await src.render(page, width: 2600);
     if (img == null) throw 'تعذر عرض الصفحة الأصلية';
     final w = img.width.toDouble(), h = img.height.toDouble();
     try {
-      final hocr = await _ocr(img, psm: '3', hocr: true);
+      final hocr = await _ocr(img, psm: '3', lang: lang, hocr: true);
       return OcrPage(page, w, h, parseHocr(hocr));
     } finally {
       img.dispose();
@@ -213,7 +208,7 @@ class Rereader {
       }
     } catch (_) {}
     if (!pages.any((p) => p.page == newPage.page)) pages.add(newPage);
-    final rebuilt = buildBook(pages, bookId: book.bookId, title: book.title, totalPages: book.totalPages);
+    final rebuilt = buildBook(pages, bookId: book.bookId, title: book.title, totalPages: book.totalPages, ocrLang: book.ocrLang);
     return rebuilt.blocks.where((b) => b.page == newPage.page && b.type != BookBlockType.pageMarker).toList();
   }
 }

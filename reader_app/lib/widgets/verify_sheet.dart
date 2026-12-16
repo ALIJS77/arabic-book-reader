@@ -5,13 +5,14 @@ import 'package:flutter/material.dart';
 import '../models/book_models.dart';
 import '../services/page_source.dart';
 
-enum VerifyKind { replace, recheckPage, original, copy, bookmark }
+enum VerifyKind { replace, changeType, recheckPage, original, copy, bookmark }
 
 class VerifyResult {
   final VerifyKind kind;
   final String? text;
   final List<SourceLine>? source;
-  const VerifyResult(this.kind, {this.text, this.source});
+  final BookBlockType? type;
+  const VerifyResult(this.kind, {this.text, this.source, this.type});
 }
 
 /// Long-press panel: compare a word/line with the original scan, re-read it,
@@ -21,20 +22,25 @@ Future<VerifyResult?> showVerifySheet(
   required BookBlock block,
   required int? charOffset,
   required PageSource? source,
+  String ocrLang = 'ara',
 }) {
   return showModalBottomSheet<VerifyResult>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (ctx) => _VerifySheet(block: block, charOffset: charOffset, source: source),
+    builder: (ctx) => _VerifySheet(block: block, charOffset: charOffset, source: source, ocrLang: ocrLang),
   );
 }
+
+/// Symbols that OCR often misses in Arabic books, for one-tap insertion.
+const _symbols = ['ﷺ', '﴿', '﴾', 'ؓ', 'ؒ', '؏', 'ﷻ', '«', '»', '،', '؛', '؟', '…', 'ـ'];
 
 class _VerifySheet extends StatefulWidget {
   final BookBlock block;
   final int? charOffset;
   final PageSource? source;
-  const _VerifySheet({required this.block, required this.charOffset, required this.source});
+  final String ocrLang;
+  const _VerifySheet({required this.block, required this.charOffset, required this.source, required this.ocrLang});
 
   @override
   State<_VerifySheet> createState() => _VerifySheetState();
@@ -92,7 +98,7 @@ class _VerifySheetState extends State<_VerifySheet> {
       _options = null;
     });
     try {
-      final opts = await Rereader.rereadLine(src, b.page, b.source![li]);
+      final opts = await Rereader.rereadLine(src, b.page, b.source![li], lang: widget.ocrLang);
       if (!mounted) return;
       setState(() => _options = opts);
     } catch (e) {
@@ -120,12 +126,38 @@ class _VerifySheetState extends State<_VerifySheet> {
         title: const Text('تعديل يدوي'),
         content: SizedBox(
           width: double.maxFinite,
-          child: TextField(
-            controller: c,
-            autofocus: true,
-            minLines: 3,
-            maxLines: 12,
-            decoration: const InputDecoration(border: OutlineInputBorder()),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: c,
+                autofocus: true,
+                minLines: 3,
+                maxLines: 10,
+                decoration: const InputDecoration(border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final sym in _symbols)
+                    ActionChip(
+                      label: Text(sym, style: const TextStyle(fontSize: 18)),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () {
+                        final sel = c.selection;
+                        final start = sel.isValid ? sel.start : c.text.length;
+                        final end = sel.isValid ? sel.end : c.text.length;
+                        c.value = TextEditingValue(
+                          text: c.text.replaceRange(start, end, sym),
+                          selection: TextSelection.collapsed(offset: start + sym.length),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ],
           ),
         ),
         actions: [
@@ -264,6 +296,20 @@ class _VerifySheetState extends State<_VerifySheet> {
             icon: const Icon(Icons.edit_outlined),
             label: const Text('تعديل يدوي'),
           ),
+          if (b.type == BookBlockType.heading || b.type == BookBlockType.paragraph) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () => Navigator.pop(
+                context,
+                VerifyResult(
+                  VerifyKind.changeType,
+                  type: b.type == BookBlockType.heading ? BookBlockType.paragraph : BookBlockType.heading,
+                ),
+              ),
+              icon: Icon(b.type == BookBlockType.heading ? Icons.notes : Icons.title),
+              label: Text(b.type == BookBlockType.heading ? 'اجعلها فقرة عادية (بدون عريض ولون)' : 'اجعلها عنواناً'),
+            ),
+          ],
           if (src != null) ...[
             const SizedBox(height: 8),
             OutlinedButton.icon(

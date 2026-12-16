@@ -102,10 +102,12 @@ class BookBlock {
     this.edited = false,
   });
 
-  BookBlock copyWith({String? text, List<SourceLine>? source, bool? edited, bool? lowConfidence}) => BookBlock(
+  BookBlock copyWith(
+          {String? text, List<SourceLine>? source, bool? edited, bool? lowConfidence, BookBlockType? type}) =>
+      BookBlock(
         id: id,
         page: page,
-        type: type,
+        type: type ?? this.type,
         text: text ?? this.text,
         printedPage: printedPage,
         lowConfidence: lowConfidence ?? this.lowConfidence,
@@ -174,7 +176,11 @@ class BookDocument {
   /// device path such as "/storage/emulated/0/Books/x/page_{page}.jpg".
   final String? pageImagePattern;
 
+  /// Tesseract languages used for this book ("ara" or "ara+eng").
+  final String? ocrLang;
+
   const BookDocument({
+    this.ocrLang,
     required this.bookId,
     required this.title,
     required this.language,
@@ -208,6 +214,7 @@ class BookDocument {
       totalPages: total < maxPage ? maxPage : total,
       blocks: blocks,
       pageImagePattern: json['page_image_pattern'] as String?,
+      ocrLang: json['ocr_lang'] as String?,
     );
   }
 
@@ -217,6 +224,7 @@ class BookDocument {
         'language': language,
         'total_pages': totalPages,
         if (pageImagePattern != null) 'page_image_pattern': pageImagePattern,
+        if (ocrLang != null) 'ocr_lang': ocrLang,
         'blocks': blocks.map((b) => b.toJson()).toList(),
       };
 
