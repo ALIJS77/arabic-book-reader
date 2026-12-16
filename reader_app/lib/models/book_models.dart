@@ -1,6 +1,6 @@
 // Data models for the reader: book, blocks, checkpoints and preferences.
 
-enum BookBlockType { heading, paragraph, listItem, caption, footnote, pageMarker, unknown }
+enum BookBlockType { heading, paragraph, listItem, caption, footnote, poetry, pageMarker, unknown }
 
 BookBlockType bookBlockTypeFromString(String? value) {
   switch ((value ?? '').trim().toLowerCase()) {
@@ -18,6 +18,9 @@ BookBlockType bookBlockTypeFromString(String? value) {
     case 'footnote':
     case 'note':
       return BookBlockType.footnote;
+    case 'poetry':
+    case 'poem':
+      return BookBlockType.poetry;
     case 'page_marker':
       return BookBlockType.pageMarker;
     default:
@@ -37,6 +40,8 @@ String bookBlockTypeToString(BookBlockType t) {
       return 'caption';
     case BookBlockType.footnote:
       return 'footnote';
+    case BookBlockType.poetry:
+      return 'poetry';
     case BookBlockType.pageMarker:
       return 'page_marker';
     case BookBlockType.unknown:

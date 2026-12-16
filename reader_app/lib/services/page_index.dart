@@ -67,6 +67,10 @@ class PageIndex {
   static double estimateHeight(BookBlock b,
       {required double width, required double fontSize, required double lineHeight}) {
     if (b.type == BookBlockType.pageMarker) return 56;
+    if (b.type == BookBlockType.poetry) {
+      final verses = '\n'.allMatches(b.text).length + 1;
+      return verses * 2 * fontSize * lineHeight + 28;
+    }
     final scale = switch (b.type) {
       BookBlockType.heading => 1.3,
       BookBlockType.caption => 0.85,

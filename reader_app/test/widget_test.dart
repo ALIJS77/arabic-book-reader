@@ -7,6 +7,7 @@ import 'package:book_reader/services/page_index.dart';
 import 'package:book_reader/services/pdf_converter.dart';
 import 'package:book_reader/services/deep_check.dart';
 import 'package:book_reader/services/quran_check.dart';
+import 'package:book_reader/services/text_repair.dart';
 import 'package:book_reader/services/word_check.dart';
 
 void main() {
@@ -204,6 +205,84 @@ void main() {
     expect(r.changes.any((x) => x.token.text == 'ظلام'), false);
     applyChanges(book, r.changes);
     expect(book.blocks.single.text, 'العلم نور والجهل ظلام');
+  });
+
+  group('damaged PDF text (real samples from «الإمام الهادي قدوة وأسوة»)', () {
+    test('a damaged text layer is detected, a clean one is not', () {
+      const garbled = 'وقد قال ربّنا سبحانه : { ف\n'
+          'ِ ِم َ ين } (هود/\n'
+          'ُ ُ وا م ْجر\n'
+          'ِ ِيه َ و َكان\n'
+          'ُوا ف\n'
+          'ِف\n'
+          'ْر\n'
+          'ُت\n'
+          'َ ُم َ وا مآ ا\n'
+          'حمد ہلل رب العالمين';
+      expect(looksBroken(garbled), true);
+      expect(looksBroken('وكان يقود أولئك البقية الصالحة نبي مرسل أو وصي نبي أو عالم رباني يتوارثون الدعوة إلى الله'), false);
+    });
+
+    test('repairs: «ہلل», orphan tanween with swapped lines', () {
+      expect(repairText('حمد ہلل رب العالمين', null), 'حمد لله رب العالمين');
+      expect(repairText('ً : هل تكفي أحدنا صلة بالأئمة\nأفكر في نفسي أحيانا', null),
+          'أفكر في نفسي أحياناً : هل تكفي أحدنا صلة بالأئمة');
+    });
+
+    test('«لا» swapped back to «ال» only when it makes a known word', () {
+      final dict = ArabicDictionary.fromFrequencies({'التي': 900, 'الإمام': 500, 'السلام': 500, 'لا': 900});
+      final c = WordChecker(dict, BookDocument(bookId: 'x', title: '', language: 'ar', totalPages: 1, blocks: []));
+      expect(fixLamAlef('لاتي', c), 'التي');
+      expect(fixLamAlef('لاإمام', c), 'الإمام');
+      expect(fixLamAlef('لاسلام', c), 'السلام');
+      expect(fixLamAlef('لا', c), 'لا');
+    });
+
+    final q = QuranIndex.fromText(
+      '4\t65\tفَلَا وَرَبِّكَ لَا يُؤْمِنُونَ حَتَّىٰ يُحَكِّمُوكَ فِيمَا شَجَرَ بَيْنَهُمْ ثُمَّ لَا يَجِدُوا فِي أَنفُسِهِمْ حَرَجًا مِّمَّا قَضَيْتَ وَيُسَلِّمُوا تَسْلِيمًا\n'
+          '11\t116\tفَلَوْلَا كَانَ مِنَ الْقُرُونِ مِن قَبْلِكُمْ أُولُو بَقِيَّةٍ يَنْهَوْنَ عَنِ الْفَسَادِ فِي الْأَرْضِ إِلَّا قَلِيلًا مِّمَّنْ أَنجَيْنَا مِنْهُمْ وَاتَّبَعَ الَّذِينَ ظَلَمُوا مَا أُتْرِفُوا فِيهِ وَكَانُوا مُجْرِمِينَ\n'
+          '57\t25\tلَقَدْ أَرْسَلْنَا رُسُلَنَا بِالْبَيِّنَاتِ وَأَنزَلْنَا مَعَهُمُ الْكِتَابَ وَالْمِيزَانَ لِيَقُومَ النَّاسُ بِالْقِسْطِ وَأَنزَلْنَا الْحَدِيدَ فِيهِ بَأْسٌ شَدِيدٌ وَمَنَافِعُ لِلنَّاسِ وَلِيَعْلَمَ اللَّهُ مَن يَنصُرُهُ وَرُسُلَهُ بِالْغَيْبِ إِنَّ اللَّهَ قَوِيٌّ عَزِيزٌ\n',
+      '4\tالنساء\n11\tهود\n57\tالحديد\n',
+    );
+    BookDocument one(String t) => BookDocument(
+          bookId: 'c',
+          title: 't',
+          language: 'ar',
+          totalPages: 1,
+          blocks: [BookBlock(id: 'p001_b001', page: 1, type: BookBlockType.paragraph, text: t)],
+        );
+
+    test('verse restored from its reference: partial quote with OCR errors', () {
+      final book = one('وقد قال ربنا سبحانه : { فلولا كان من القرون من قبلكم اولو بقيه ينهون عن الفساد في الارض } (هود/116) وكان');
+      final fixes = findCitations(book, q);
+      expect(fixes.length, 1);
+      expect(fixes.single.label, contains('هود'));
+      expect(fixes.single.label, contains('جزء'));
+      applyQuranFixes(book, const [], const [], withTashkeel: false, citations: fixes);
+      expect(book.blocks.single.text,
+          'وقد قال ربنا سبحانه : { فَلَوْلَا كَانَ مِنَ الْقُرُونِ مِن قَبْلِكُمْ أُولُو بَقِيَّةٍ يَنْهَوْنَ عَنِ الْفَسَادِ فِي الْأَرْضِ } (هود/116) وكان');
+    });
+
+    test('verse restored from its reference even when completely garbled («الحديد25/»)', () {
+      final book = one('يقول : { ل ْد ِ َق ْر َسل َ ْن أ ُ ِ ي ٌ ز } (الحديد25/) ان ما');
+      final fixes = findCitations(book, q);
+      expect(fixes.length, 1);
+      applyQuranFixes(book, const [], const [], withTashkeel: false, citations: fixes);
+      expect(book.blocks.single.text, startsWith('يقول : { لَقَدْ أَرْسَلْنَا'));
+      expect(book.blocks.single.text, endsWith('قَوِيٌّ عَزِيزٌ } (الحديد25/) ان ما'));
+    });
+
+    test('poetry keeps one verse per line', () {
+      final page = OcrPage(1, 1000, 2000, const [
+        OcrLine('فأنشده وهو جالس عنده :', 100, 200, 900, 240, 1, 95),
+        OcrLine('باتوا على قلل الأجبال تحرسهم * غلب الرجال فلم تنفعهم القلل', 100, 260, 900, 300, 2, 95),
+        OcrLine('واستنزلوا بعد عز من معاقلهم * واسكنوا حفرا يا بئسما نزلوا', 100, 305, 900, 345, 2, 95),
+      ]);
+      final book = buildBook([page], bookId: 'p', title: 't', totalPages: 1);
+      expect(book.blocks.length, 2);
+      expect(book.blocks[1].type, BookBlockType.poetry);
+      expect(book.blocks[1].text.split('\n').length, 2);
+    });
   });
 
   test('page image pattern', () {

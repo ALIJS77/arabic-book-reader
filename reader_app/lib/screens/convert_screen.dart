@@ -192,7 +192,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
           value: _useTextLayer,
           onChanged: (v) => setState(() => _useTextLayer = v),
           title: const Text('استعمل النص الموجود في الملف إن وُجد'),
-          subtitle: const Text('أسرع. أطفئه إذا ظهر النص العربي مقلوباً أو غريباً.'),
+          subtitle: const Text('أسرع. والصفحات التي نصها الداخلي تالف تُكتشف تلقائياً وتُقرأ من الصورة.'),
         ),
         const SizedBox(height: 16),
         FilledButton.icon(
@@ -236,6 +236,17 @@ class _ConvertScreenState extends State<ConvertScreen> {
       ),
       const SizedBox(height: 8),
       Center(child: Text(_eta(), style: theme.textTheme.bodySmall)),
+      if ((p?.brokenTextPages ?? 0) > 0)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Center(
+            child: Text(
+              'صفحات نصها الداخلي تالف فقرأتها من الصورة: ${p!.brokenTextPages}',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall,
+            ),
+          ),
+        ),
       const SizedBox(height: 32),
       OutlinedButton.icon(
         onPressed: () => setState(() => _cancel.cancelled = true),

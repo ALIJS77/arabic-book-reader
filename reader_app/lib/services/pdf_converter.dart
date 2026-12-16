@@ -18,6 +18,8 @@ import 'package:tesseract_ocr/ocr_engine_config.dart';
 import 'package:tesseract_ocr/tesseract_ocr.dart';
 
 import '../models/book_models.dart';
+import 'text_repair.dart';
+import 'word_check.dart';
 
 // ----------------------------------------------------------------- data types
 class OcrLine {
@@ -74,7 +76,10 @@ class ConversionProgress {
   final int done;
   final int total;
   final int fromCache;
-  const ConversionProgress(this.done, this.total, this.fromCache);
+
+  /// Pages whose embedded text was damaged and were read from the image.
+  final int brokenTextPages;
+  const ConversionProgress(this.done, this.total, this.fromCache, [this.brokenTextPages = 0]);
 }
 
 class CancelFlag {
@@ -240,6 +245,9 @@ final _footStart = RegExp(r'^\s*[(\[]?[0-9٠-٩]{1,3}[)\]]?[\s\-–.:]');
 final _sentenceEnd = RegExp(r'[.!?؟:;؛»”")\]]\s*$');
 final _latin = RegExp(r'[A-Za-z]');
 
+final _poetrySep = RegExp(r'\s[*٭✱]\s|\s[*٭✱]|[*٭✱]\s');
+bool _isVerseLine(OcrLine l) => _poetrySep.hasMatch(l.text) && l.text.length < 140;
+
 String _join(List<OcrLine> lines) {
   var out = '';
   for (final l in lines) {
@@ -285,8 +293,13 @@ List<List<OcrLine>> _paragraphs(List<OcrLine> lines, double medianH) {
     final bigGap = gap > medianH * 0.9;
     final sizeJump = l.height > prev.height * 1.35 || prev.height > l.height * 1.35;
     final startsList = _listRe.hasMatch(l.text);
+    final poetryBoundary = _isVerseLine(l) != _isVerseLine(prev); // poems stay separate from prose
     final continues = !_sentenceEnd.hasMatch(prev.text) && gap <= medianH * 0.6;
-    if ((samePar || continues) && !bigGap && !sizeJump && !startsList) {
+    if ((samePar || continues || (_isVerseLine(l) && _isVerseLine(prev))) &&
+        !bigGap &&
+        !sizeJump &&
+        !startsList &&
+        !poetryBoundary) {
       paras.last.add(l);
     } else {
       paras.add([l]);
@@ -346,14 +359,16 @@ BookDocument buildBook(
           ];
     final (body, foot) = _splitFootnotes(p, medianH);
     for (final para in _paragraphs(body, medianH)) {
-      final text = _join(para);
+      final poetry = para.where(_isVerseLine).length * 2 >= para.length;
+      // Poems keep one verse per line («صدر * عجز»).
+      final text = poetry ? para.map((l) => l.text.trim()).join('\n') : _join(para);
       if (text.isEmpty) continue;
       n++;
       final conf = para.map((l) => l.conf).reduce((a, b) => a + b) / para.length;
       blocks.add(BookBlock(
         id: 'p${pad(p.page)}_b${pad(n)}',
         page: p.page,
-        type: _classify(para, text, medianH),
+        type: poetry ? BookBlockType.poetry : _classify(para, text, medianH),
         text: text,
         lowConfidence: conf < 60,
         source: src(para),
@@ -456,6 +471,16 @@ class PdfConverter {
       final count = to - from + 1;
       final results = <OcrPage>[];
       var cached = 0;
+      var broken = 0;
+      WordChecker? repairChecker;
+      if (useTextLayer) {
+        try {
+          repairChecker = WordChecker(
+            await ArabicDictionary.load(),
+            BookDocument(bookId: '_', title: '', language: 'ar', totalPages: 1, blocks: []),
+          );
+        } catch (_) {}
+      }
       for (var pno = from; pno <= to; pno++) {
         if (cancel.cancelled) return null;
         final cacheFile = File('${cache.path}/p_${pno.toString().padLeft(4, '0')}.json');
@@ -463,7 +488,7 @@ class PdfConverter {
           try {
             results.add(OcrPage.fromJson(jsonDecode(await cacheFile.readAsString()) as Map<String, dynamic>));
             cached++;
-            onProgress(ConversionProgress(pno - from + 1, count, cached));
+            onProgress(ConversionProgress(pno - from + 1, count, cached, broken));
             continue;
           } catch (_) {/* corrupt cache: redo the page */}
         }
@@ -474,7 +499,11 @@ class PdfConverter {
           final raw = await page.loadText();
           final text = raw?.fullText ?? '';
           if (text.replaceAll(RegExp(r'\s'), '').length >= 40) {
-            result = _fromTextLayer(pno, text);
+            if (looksBroken(text)) {
+              broken++; // damaged embedded text: read this page from its image
+            } else {
+              result = _fromTextLayer(pno, repairText(text, repairChecker));
+            }
           }
         }
 
@@ -497,7 +526,7 @@ class PdfConverter {
         }
         await cacheFile.writeAsString(jsonEncode(result.toJson()));
         results.add(result);
-        onProgress(ConversionProgress(pno - from + 1, count, cached));
+        onProgress(ConversionProgress(pno - from + 1, count, cached, broken));
       }
       return buildBook(results,
           bookId: bookId, title: title, totalPages: total, pageImagePattern: 'pdf:$pdfPath', ocrLang: language);

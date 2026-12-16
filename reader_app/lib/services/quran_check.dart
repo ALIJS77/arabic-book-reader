@@ -30,7 +30,34 @@ class QuranIndex {
   final Map<String, List<int>> tri; // skeleton trigram → first word position
   final Map<int, String> chapterNames;
 
-  QuranIndex(this.sura, this.aya, this.wNorm, this.wPlain, this.wDiac, this.wVerse, this.tri, this.chapterNames);
+  /// First word position of each verse (length = verses + 1).
+  final List<int> verseStart;
+  final Map<int, int> _verseByKey = {};
+  final Map<String, int> _suraByName = {};
+
+  QuranIndex(this.sura, this.aya, this.wNorm, this.wPlain, this.wDiac, this.wVerse, this.tri, this.chapterNames,
+      this.verseStart) {
+    for (var v = 0; v < sura.length; v++) {
+      _verseByKey[sura[v] * 1000 + aya[v]] = v;
+    }
+    chapterNames.forEach((id, name) {
+      final n = _suraKey(name);
+      _suraByName[n] = id;
+    });
+  }
+
+  static String _suraKey(String name) {
+    var n = normWord(name.replaceAll(' ', '')).replaceAll('ة', 'ه');
+    if (n.startsWith('سوره')) n = n.substring(4);
+    if (n.startsWith('ال')) n = n.substring(2);
+    return n;
+  }
+
+  /// Sura number from a name as written in a book («هود», «سورة الحديد», «آل عمران»).
+  int? suraNumber(String name) => _suraByName[_suraKey(name)];
+
+  /// Verse index for sura:aya, or null.
+  int? verse(int s, int a) => _verseByKey[s * 1000 + a];
 
   static Future<QuranIndex>? _loading;
 
@@ -80,7 +107,11 @@ QuranIndex _buildQuran((String, String) input) {
     final p = l.split('\t');
     if (p.length >= 2) names[int.tryParse(p[0]) ?? 0] = p[1].trim();
   }
-  return QuranIndex(sura, aya, wNorm, wPlain, wDiac, wVerse, tri, names);
+  final verseStart = List<int>.filled(sura.length + 1, wNorm.length);
+  for (var g = wVerse.length - 1; g >= 0; g--) {
+    verseStart[wVerse[g]] = g;
+  }
+  return QuranIndex(sura, aya, wNorm, wPlain, wDiac, wVerse, tri, names, verseStart);
 }
 
 int _lev(String a, String b, int cap) {
@@ -186,10 +217,19 @@ List<NameFix> findNameFixes(BookDocument book, WordChecker checker) {
 /// Applies the accepted fixes. With [withTashkeel] the whole verse is written
 /// exactly as the Tanzil text (with tashkeel); otherwise only wrong letters
 /// are fixed.
-int applyQuranFixes(BookDocument book, List<VerseMatch> verses, List<NameFix> names, {required bool withTashkeel}) {
+int applyQuranFixes(BookDocument book, List<VerseMatch> verses, List<NameFix> names,
+    {required bool withTashkeel, List<CitationFix> citations = const []}) {
+  // 1. Restored verses (whole ranges). Word fixes inside them are dropped.
+  final cit = <int, List<CitationFix>>{};
+  for (final c in citations.where((c) => c.accepted)) {
+    (cit[c.blockIndex] ??= []).add(c);
+  }
+  bool insideCitation(int bi, WordToken t) => cit[bi]?.any((c) => t.start >= c.start && t.end <= c.end) ?? false;
+
   final perBlock = <int, List<(WordToken, String)>>{};
   for (final v in verses.where((v) => v.accepted)) {
     for (var k = 0; k < v.tokens.length; k++) {
+      if (insideCitation(v.blockIndex, v.tokens[k])) continue;
       final differs = v.fixes.contains(k);
       if (withTashkeel) {
         (perBlock[v.blockIndex] ??= []).add((v.tokens[k], v.quranDiac[k]));
@@ -199,10 +239,27 @@ int applyQuranFixes(BookDocument book, List<VerseMatch> verses, List<NameFix> na
     }
   }
   for (final n in names.where((n) => n.accepted)) {
+    if (insideCitation(n.blockIndex, n.token)) continue;
     final list = perBlock[n.blockIndex] ??= [];
     if (!list.any((e) => e.$1.start == n.token.start)) list.add((n.token, n.fixed));
   }
   var count = 0;
+  // Blocks with restored verses: plain text edits, right to left.
+  for (final bi in cit.keys) {
+    final edits = <(int, int, String)>[
+      for (final c in cit[bi]!) (c.start, c.end, c.newText),
+      for (final (t, w) in perBlock.remove(bi) ?? const <(WordToken, String)>[]) (t.core.$1, t.core.$2, w),
+    ]..sort((a, b) => b.$1.compareTo(a.$1));
+    var text = book.blocks[bi].text;
+    var lastStart = text.length + 1;
+    for (final (a, e, w) in edits) {
+      if (e > lastStart) continue; // overlaps a later edit
+      text = text.replaceRange(a, e, w);
+      lastStart = a;
+      count++;
+    }
+    book.blocks[bi] = book.blocks[bi].copyWith(text: text.replaceAll(RegExp(r' {2,}'), ' '), edited: true);
+  }
   perBlock.forEach((bi, list) {
     list.sort((a, b) => b.$1.start.compareTo(a.$1.start)); // right to left keeps ranges valid
     var b = book.blocks[bi];
@@ -213,4 +270,101 @@ int applyQuranFixes(BookDocument book, List<VerseMatch> verses, List<NameFix> na
     book.blocks[bi] = b;
   });
   return count;
+}
+
+
+// ----------------------------------------------------------------- verses by reference
+/// «{ … } (هود/116)», «﴿ … ﴾ (سورة الحديد: 25)», «(الحديد25/)», «(البقرة/2-5)».
+final _citation = RegExp(
+  r'[(\[]\s*(?:سورة\s*)?([\u0621-\u0652\u0670\u0640 ]{2,24}?)\s*[/:\-،,]?\s*'
+  r'([0-9٠-٩]{1,3})(?:\s*[-–]\s*([0-9٠-٩]{1,3}))?\s*/?\s*[)\]]',
+);
+const _openBraces = ['{', '﴿', '﴾'];
+const _closeBraces = ['}', '﴾', '﴿'];
+
+int _num(String s) => int.parse(s.split('').map((c) {
+      final i = '٠١٢٣٤٥٦٧٨٩'.indexOf(c);
+      return i >= 0 ? '$i' : c;
+    }).join());
+
+class CitationFix {
+  final int blockIndex;
+  final int start, end; // range of the verse text inside the braces
+  final String oldText;
+  final String newText;
+  final String label;
+  bool accepted = true;
+  CitationFix(this.blockIndex, this.start, this.end, this.oldText, this.newText, this.label);
+}
+
+/// Finds quotes followed by a reference to sura/verse and proposes the
+/// authenticated text (with tashkeel) in their place. Works even when the
+/// quoted text is completely garbled, because the reference says which verse.
+List<CitationFix> findCitations(BookDocument book, QuranIndex q) {
+  final out = <CitationFix>[];
+  for (var bi = 0; bi < book.blocks.length; bi++) {
+    final b = book.blocks[bi];
+    if (b.type == BookBlockType.pageMarker) continue;
+    final text = b.text;
+    for (final m in _citation.allMatches(text)) {
+      final s = q.suraNumber(m.group(1)!.trim());
+      if (s == null) continue;
+      final a1 = _num(m.group(2)!);
+      final a2 = m.group(3) == null ? a1 : _num(m.group(3)!);
+      final v1 = q.verse(s, a1), v2 = q.verse(s, a2);
+      if (v1 == null || v2 == null || v2 < v1) continue;
+
+      // The quote just before the reference: «{ … }».
+      var close = -1;
+      for (var k = m.start - 1; k >= 0 && k >= m.start - 8; k--) {
+        if (_closeBraces.contains(text[k])) {
+          close = k;
+          break;
+        }
+      }
+      if (close < 0) continue;
+      var open = -1;
+      for (var k = close - 1; k >= 0 && k >= close - 2500; k--) {
+        if (_openBraces.contains(text[k])) {
+          open = k;
+          break;
+        }
+        if (text[k] == '}') break;
+      }
+      if (open < 0) continue;
+      final inner = text.substring(open + 1, close);
+
+      // Which part of the verse(s) was quoted?
+      final g0 = q.verseStart[v1], g1 = q.verseStart[v2 + 1];
+      final verseNorm = q.wNorm.sublist(g0, g1);
+      final innerWords = inner.split(RegExp(r'\s+')).map(normWord).where((w) => w.length > 1).toList();
+      var from = 0, to = verseNorm.length - 1;
+      final hits = <int>[];
+      var pos = 0;
+      for (final w in innerWords) {
+        for (var k = pos; k < verseNorm.length; k++) {
+          if (_similar(w, verseNorm[k])) {
+            hits.add(k);
+            pos = k + 1;
+            break;
+          }
+        }
+      }
+      if (innerWords.isNotEmpty && hits.length >= innerWords.length * 0.5 && hits.length >= 2) {
+        from = hits.first;
+        to = hits.last;
+        // A clean quote of the whole verse often skips nothing; widen to the
+        // verse edges if only a word or two are missing there.
+        if (from <= 1) from = 0;
+        if (verseNorm.length - 1 - to <= 1) to = verseNorm.length - 1;
+      }
+      final words = q.wDiac.sublist(g0 + from, g0 + to + 1);
+      final whole = from == 0 && to == verseNorm.length - 1;
+      final label = '${q.label(v1, v2)}${whole ? '' : ' (جزء من الآية)'}';
+      final newText = ' ${words.join(' ')} ';
+      if (inner.trim() == newText.trim()) continue; // already exact
+      out.add(CitationFix(bi, open + 1, close, inner.trim(), newText, label));
+    }
+  }
+  return out;
 }

@@ -33,8 +33,16 @@ class BlockView extends StatelessWidget {
   /// Ranges of suspicious words to underline (dotted orange).
   final List<(int, int)>? suspicious;
 
+  /// Ranges of footnote references like «(3)» — shown tappable.
+  final List<(int, int)>? refs;
+
+  /// Tap on the text: receives the character offset under the finger.
+  final void Function(int offset)? onTapAt;
+
   const BlockView({
     this.suspicious,
+    this.refs,
+    this.onTapAt,
     this.isFirstFootnote = false,
     this.onLongPressAt,
     super.key,
@@ -45,31 +53,91 @@ class BlockView extends StatelessWidget {
     this.highlighted = false,
   });
 
-  Text _txt(String text, {bool softWrap = true, TextDirection? textDirection, TextAlign? textAlign, TextStyle? style}) {
-    final sus = suspicious;
-    if (sus == null || sus.isEmpty) {
-      return Text(text, softWrap: softWrap, textDirection: textDirection, textAlign: textAlign, style: style);
-    }
-    final mark = TextStyle(
+  Text _txt(String text, {bool softWrap = true, TextDirection? textDirection, TextAlign? textAlign, TextStyle? style}) =>
+      _txtAt(text, 0, softWrap: softWrap, textDirection: textDirection, textAlign: textAlign, style: style);
+
+  /// [text] is the part of the block starting at [base] (for poetry halves).
+  Text _txtAt(String text, int base,
+      {bool softWrap = true, TextDirection? textDirection, TextAlign? textAlign, TextStyle? style}) {
+    final marks = <(int, int, TextStyle)>[];
+    final sus = const TextStyle(
       decoration: TextDecoration.underline,
       decorationStyle: TextDecorationStyle.dotted,
       decorationColor: Colors.deepOrange,
       decorationThickness: 2.5,
     );
+    final ref = TextStyle(
+      color: palette.accent,
+      fontWeight: FontWeight.bold,
+      fontSize: (style?.fontSize ?? prefs.fontSize) * 0.8,
+    );
+    for (final (a, b) in suspicious ?? const <(int, int)>[]) {
+      marks.add((a - base, b - base, sus));
+    }
+    for (final (a, b) in refs ?? const <(int, int)>[]) {
+      marks.add((a - base, b - base, ref));
+    }
+    marks.removeWhere((m) => m.$1 < 0 || m.$2 > text.length || m.$2 <= m.$1);
+    if (marks.isEmpty) {
+      return Text(text, softWrap: softWrap, textDirection: textDirection, textAlign: textAlign, style: style);
+    }
+    marks.sort((x, y) => x.$1.compareTo(y.$1));
     final spans = <TextSpan>[];
     var pos = 0;
-    for (final (s, e) in sus) {
-      if (s < pos || e > text.length || e <= s) continue;
-      if (s > pos) spans.add(TextSpan(text: text.substring(pos, s)));
-      spans.add(TextSpan(text: text.substring(s, e), style: mark));
-      pos = e;
+    for (final (a, b, st) in marks) {
+      if (a < pos) continue; // overlapping: keep the first
+      if (a > pos) spans.add(TextSpan(text: text.substring(pos, a)));
+      spans.add(TextSpan(text: text.substring(a, b), style: st));
+      pos = b;
     }
     if (pos < text.length) spans.add(TextSpan(text: text.substring(pos)));
     return Text.rich(TextSpan(children: spans),
         softWrap: softWrap, textDirection: textDirection, textAlign: textAlign, style: style);
   }
 
-  Widget _t(Text t) => onLongPressAt == null ? t : PressableText(onLongPressAt: onLongPressAt!, child: t);
+  Widget _t(Text t, [int base = 0]) => onLongPressAt == null && onTapAt == null
+      ? t
+      : PressableText(
+          onLongPressAt: (o) => onLongPressAt?.call(base + o),
+          onTapAt: onTapAt == null ? null : (o) => onTapAt!(base + o),
+          child: t,
+        );
+
+  /// A poem: one verse per line, the two halves («صدر * عجز») centred.
+  Widget _poetry(TextStyle base, TextDirection dir) {
+    final verses = <Widget>[];
+    var offset = 0;
+    for (final line in block.text.split('\n')) {
+      final halves = <Widget>[];
+      final sep = RegExp(r'\s*[*٭✱]\s*');
+      var start = 0;
+      for (final m in [...sep.allMatches(line), null]) {
+        final end = m?.start ?? line.length;
+        final half = line.substring(start, end).trim();
+        if (half.isNotEmpty) {
+          final at = offset + line.indexOf(half, start);
+          halves.add(_t(_txtAt(half, at, textDirection: dir, textAlign: TextAlign.center, style: base), at));
+        }
+        if (m != null) start = m.end;
+      }
+      verses.add(Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Column(children: halves),
+      ));
+      offset += line.length + 1;
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+        decoration: BoxDecoration(
+          border: BorderDirectional(start: BorderSide(color: palette.divider, width: 3)),
+        ),
+        child: Column(children: verses),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -143,6 +211,9 @@ class BlockView extends StatelessWidget {
           ),
         );
         break;
+      case BookBlockType.poetry:
+        child = _poetry(base, dir);
+        break;
       case BookBlockType.paragraph:
       case BookBlockType.unknown:
       case BookBlockType.pageMarker:
@@ -210,7 +281,8 @@ class BlockView extends StatelessWidget {
 class PressableText extends StatefulWidget {
   final Text child;
   final void Function(int offset) onLongPressAt;
-  const PressableText({super.key, required this.child, required this.onLongPressAt});
+  final void Function(int offset)? onTapAt;
+  const PressableText({super.key, required this.child, required this.onLongPressAt, this.onTapAt});
 
   @override
   State<PressableText> createState() => _PressableTextState();
@@ -221,16 +293,16 @@ class _PressableTextState extends State<PressableText> {
 
   @override
   Widget build(BuildContext context) {
+    int offsetAt(Offset global) {
+      final ro = _key.currentContext?.findRenderObject();
+      if (ro is RenderParagraph && ro.hasSize) return ro.getPositionForOffset(ro.globalToLocal(global)).offset;
+      return 0;
+    }
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onLongPressStart: (d) {
-        var offset = 0;
-        final ro = _key.currentContext?.findRenderObject();
-        if (ro is RenderParagraph && ro.hasSize) {
-          offset = ro.getPositionForOffset(ro.globalToLocal(d.globalPosition)).offset;
-        }
-        widget.onLongPressAt(offset);
-      },
+      onLongPressStart: (d) => widget.onLongPressAt(offsetAt(d.globalPosition)),
+      onTapUp: widget.onTapAt == null ? null : (d) => widget.onTapAt!(offsetAt(d.globalPosition)),
       child: KeyedSubtree(key: _key, child: widget.child),
     );
   }

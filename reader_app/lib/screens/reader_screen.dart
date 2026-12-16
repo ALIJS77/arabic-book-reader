@@ -9,6 +9,7 @@ import '../services/deep_check.dart';
 import '../services/page_index.dart';
 import '../services/page_source.dart';
 import '../services/quran_check.dart';
+import '../services/text_repair.dart';
 import '../services/word_check.dart';
 import '../services/reader_storage_service.dart';
 import '../theme/reader_theme.dart';
@@ -89,6 +90,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       setState(() {
         _checker = WordChecker(dict, book);
         _suspCache.clear();
+      _refsCache.clear();
       });
     });
 
@@ -741,10 +743,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     );
     List<VerseMatch> verses;
     List<NameFix> names;
+    List<CitationFix> citations;
     try {
       final q = await QuranIndex.load();
       final checker = _checker ?? WordChecker(await ArabicDictionary.load(), book);
       _checker ??= checker;
+      citations = findCitations(book, q);
       verses = findVerses(book, q);
       names = findNameFixes(book, checker);
     } catch (e) {
@@ -755,7 +759,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     nav.pop();
     if (!mounted) return;
     final withErrors = verses.where((v) => v.fixes.isNotEmpty).length;
-    if (withErrors == 0 && names.isEmpty && verses.isEmpty) {
+    if (withErrors == 0 && names.isEmpty && verses.isEmpty && citations.isEmpty) {
       _toast('لم أجد آيات أو أسماء تحتاج تصحيح ✓');
       return;
     }
@@ -774,7 +778,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
                 child: Text(
-                  'وجدت ${verses.length} مقطعاً قرآنياً، فيها أخطاء: $withErrors · أسماء الله تحتاج تصحيح: ${names.length}',
+                  'آيات لها مرجع (السورة/الآية): ${citations.length} · مقاطع قرآنية أخرى: ${verses.length}، فيها أخطاء: $withErrors · أسماء الله: ${names.length}',
                   style: Theme.of(ctx).textTheme.titleSmall,
                 ),
               ),
@@ -788,6 +792,27 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               Expanded(
                 child: ListView(
                   children: [
+                    if (citations.isNotEmpty)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
+                        child: Text('استعادة الآيات من مرجعها (بالتشكيل كما في المصحف)',
+                            style: TextStyle(fontWeight: FontWeight.bold)),
+                      ),
+                    for (final c in citations)
+                      CheckboxListTile(
+                        value: c.accepted,
+                        onChanged: (x) => setLocal(() => c.accepted = x ?? false),
+                        title: Text('${c.label} – ${pageOf(c.blockIndex)}'),
+                        subtitle: Text(
+                          'الحالي: ${c.oldText.length > 50 ? '${c.oldText.substring(0, 50)}…' : c.oldText}\n'
+                          'الموثّق: ${c.newText.trim().length > 80 ? '${c.newText.trim().substring(0, 80)}…' : c.newText.trim()}',
+                        ),
+                      ),
+                    if (citations.isNotEmpty && shown.isNotEmpty)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
+                        child: Text('مقاطع قرآنية أخرى', style: TextStyle(fontWeight: FontWeight.bold)),
+                      ),
                     for (final v in shown)
                       CheckboxListTile(
                         value: v.accepted,
@@ -826,7 +851,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                     const SizedBox(width: 12),
                     Expanded(
                       child: FilledButton(
-                        onPressed: shown.isEmpty && names.isEmpty
+                        onPressed: shown.isEmpty && names.isEmpty && citations.isEmpty
                             ? null
                             : () {
                                 for (final v in verses) {
@@ -846,8 +871,133 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       }),
     );
     if (apply != true || !mounted) return;
-    final n = applyQuranFixes(book, verses, names, withTashkeel: withTashkeel);
+    final n = applyQuranFixes(book, verses, names, withTashkeel: withTashkeel, citations: citations);
     await _afterEdit('تم: $n كلمة طابقت نص المصحف ✓');
+  }
+
+  /// Proposes fixes for errors typical of damaged PDF text («ہلل» → «لله»,
+  /// «لاتي» → «التي» …). Applies only the ticked ones.
+  Future<void> _openRepair() async {
+    final checker = _checker ?? WordChecker(await ArabicDictionary.load(), book);
+    _checker ??= checker;
+    final changes = <WordChange>[];
+    for (var i = 0; i < book.blocks.length; i++) {
+      final b = book.blocks[i];
+      if (b.type == BookBlockType.pageMarker) continue;
+      for (final t in tokenize(b)) {
+        final fixed = repairWord(t.text, checker);
+        if (fixed != t.text) {
+          final core = fixed.replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '');
+          if (core.isNotEmpty) changes.add(WordChange(i, t, core));
+        }
+      }
+    }
+    if (!mounted) return;
+    if (changes.isEmpty) {
+      _toast('لم أجد أخطاء شائعة في النص ✓');
+      return;
+    }
+    final apply = await showDialog<bool>(
+      context: _ctx,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: Text('إصلاح أخطاء النص الشائعة (${changes.length})'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                for (final c in changes)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: c.accepted,
+                    onChanged: (v) => setLocal(() => c.accepted = v ?? false),
+                    title: Text('${c.token.text}  ←  ${c.newWord}', style: const TextStyle(fontSize: 18)),
+                    subtitle: Text('صفحة ${book.blocks[c.blockIndex].page}'),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('طبّق المختار')),
+          ],
+        ),
+      ),
+    );
+    if (apply != true || !mounted) return;
+    final n = changes.where((c) => c.accepted).length;
+    applyChanges(book, changes);
+    await _afterEdit('تم إصلاح $n كلمة ✓');
+  }
+
+  // ---- Footnote references «(3)» → the note «(3) …» that follows in the chapter.
+  static final _refRe = RegExp(r'\(\s*([0-9٠-٩]{1,3})\s*\)');
+  final Map<int, List<(int, int, int)>> _refsCache = {}; // block → (start, end, note block)
+
+  List<(int, int, int)> _refsOf(int i) => _refsCache.putIfAbsent(i, () {
+        final b = book.blocks[i];
+        if (b.type == BookBlockType.pageMarker || b.type == BookBlockType.footnote) return const [];
+        final out = <(int, int, int)>[];
+        for (final m in _refRe.allMatches(b.text)) {
+          if (m.start == 0) continue; // the note's own number
+          final n = toWesternDigits(m.group(1)!);
+          final note = _noteFor(i, n);
+          if (note != null) out.add((m.start, m.end, note));
+        }
+        return out;
+      });
+
+  int? _noteFor(int from, String n) {
+    final head = RegExp('^\\(\\s*(${RegExp.escape(n)}|${n.split('').map((c) => '٠١٢٣٤٥٦٧٨٩'[int.parse(c)]).join()})\\s*\\)');
+    for (var j = from + 1; j < book.blocks.length && j < from + 800; j++) {
+      final t = book.blocks[j].text.trimLeft();
+      if (head.hasMatch(t)) return j;
+    }
+    return null;
+  }
+
+  Future<void> _onTextTap(int i, int offset) async {
+    final refs = _refsOf(i);
+    for (final (a, e, note) in refs) {
+      if (offset >= a - 1 && offset <= e + 1) {
+        final go = await showModalBottomSheet<bool>(
+          context: _ctx,
+          showDragHandle: true,
+          builder: (ctx) => SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text('الحاشية', style: Theme.of(ctx).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  Text(book.blocks[note].text, style: TextStyle(fontSize: _prefs.fontSize * 0.9, height: 1.7)),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    icon: const Icon(Icons.arrow_downward),
+                    label: const Text('اذهب إلى مكان الحاشية'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        if (go == true && mounted) {
+          await _jumpToIndex(note);
+          final m = ScaffoldMessenger.maybeOf(context);
+          m?.hideCurrentSnackBar();
+          m?.showSnackBar(SnackBar(
+            content: const Text('هذه الحاشية'),
+            duration: const Duration(seconds: 6),
+            action: SnackBarAction(label: 'رجوع للنص', onPressed: () => _jumpToIndex(i)),
+          ));
+        }
+        return;
+      }
+    }
   }
 
   void _showRules() {
@@ -925,6 +1075,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                 ? _suspCache.putIfAbsent(i, () => _checker!.suspiciousRanges(book.blocks[i]))
                                 : null,
                             onLongPressAt: (offset) => _blockActions(i, offset),
+                            refs: [for (final r in _refsOf(i)) (r.$1, r.$2)],
+                            onTapAt: _refsOf(i).isEmpty ? null : (offset) => _onTextTap(i, offset),
                           ),
                         ),
                       ),
@@ -1014,6 +1166,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               case 'deep':
                 _askDeepCheck();
                 break;
+              case 'repair':
+                _openRepair();
+                break;
               case 'mark':
                 final next = _prefs.copyWith(markSuspicious: !_prefs.markSuspicious);
                 setState(() => _prefs = next);
@@ -1029,6 +1184,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             const PopupMenuItem(
               value: 'quran',
               child: ListTile(leading: Icon(Icons.menu_book), title: Text('تدقيق الآيات وأسماء الله')),
+            ),
+            const PopupMenuItem(
+              value: 'repair',
+              child: ListTile(leading: Icon(Icons.healing), title: Text('إصلاح أخطاء النص الشائعة')),
             ),
             const PopupMenuItem(
               value: 'review',
