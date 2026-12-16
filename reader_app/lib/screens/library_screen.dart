@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../models/book_models.dart';
 import '../services/book_library.dart';
+import 'convert_screen.dart';
 import '../services/reader_storage_service.dart';
 import '../services/update_service.dart';
 import 'reader_screen.dart';
@@ -105,15 +107,31 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Future<void> _import() async {
     setState(() => _busy = true);
     try {
-      final e = await widget.library.importFromDevice();
-      if (e != null) {
+      final f = await widget.library.pickFile();
+      if (f == null) return;
+      if (await widget.library.isPdf(f)) {
+        final pdf = await widget.library.preparePdf(f);
+        if (!mounted) return;
+        setState(() => _busy = false);
+        final book = await Navigator.of(context).push<BookDocument>(
+          MaterialPageRoute(
+            builder: (_) => ConvertScreen(pdfPath: pdf.path, bookId: pdf.bookId, suggestedTitle: pdf.title),
+          ),
+        );
+        if (book == null) return;
+        final entry = await widget.library.saveConverted(book);
+        _snack('تم تحويل: ${entry.title}');
+        _refresh();
+        await _open(entry);
+      } else {
+        final e = await widget.library.importJson(f);
         _snack('تمت إضافة: ${e.title}');
         _refresh();
       }
     } on FormatException catch (err) {
       _snack(err.message);
     } catch (err) {
-      _snack('تعذر الاستيراد: $err');
+      _snack('تعذر الإضافة: $err');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -175,7 +193,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _busy ? null : _import,
         icon: const Icon(Icons.file_open_outlined),
-        label: const Text('إضافة كتاب من الجوال'),
+        label: const Text('إضافة كتاب (PDF)'),
       ),
       body: Stack(
         children: [

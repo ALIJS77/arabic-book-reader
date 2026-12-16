@@ -93,34 +93,58 @@ class BookLibrary {
     }
   }
 
-  /// Lets the user pick a book.json from the phone. Returns the new entry,
-  /// null if cancelled; throws FormatException for an invalid file.
-  Future<BookEntry?> importFromDevice() async {
-    // Android: no filter, because many file managers report .json as
-    // octet-stream/text and would hide it. iOS needs explicit type identifiers.
+  /// Opens the phone's file picker (any file type). Null when cancelled.
+  Future<XFile?> pickFile() {
+    // Android: no filter, because many file managers report .json/.pdf with odd
+    // types and would hide them. iOS needs explicit type identifiers.
     final groups = Platform.isIOS
         ? const [
-            XTypeGroup(label: 'JSON', extensions: ['json'], uniformTypeIdentifiers: ['public.json', 'public.data']),
+            XTypeGroup(
+              label: 'PDF / JSON',
+              extensions: ['pdf', 'json'],
+              uniformTypeIdentifiers: ['com.adobe.pdf', 'public.json', 'public.data'],
+            ),
           ]
         : const <XTypeGroup>[];
-    final XFile? f = await openFile(acceptedTypeGroups: groups);
-    if (f == null) return null;
-    final raw = utf8.decode(await f.readAsBytes(), allowMalformed: true);
+    return openFile(acceptedTypeGroups: groups);
+  }
 
-    final BookDocument book;
-    try {
-      book = await compute(_parseBook, raw);
-    } catch (_) {
-      throw const FormatException('الملف ليس book.json صالحاً');
+  /// True when the file starts with the PDF signature "%PDF".
+  Future<bool> isPdf(XFile f) async {
+    final head = <int>[];
+    await for (final chunk in f.openRead(0, 5)) {
+      head.addAll(chunk);
+      if (head.length >= 5) break;
     }
-    if (book.blocks.isEmpty) throw const FormatException('الملف لا يحتوي على نصوص (blocks)');
+    return head.length >= 4 && String.fromCharCodes(head.take(4)) == '%PDF';
+  }
 
-    final dir = Directory('${(await getApplicationDocumentsDirectory()).path}/books');
-    await dir.create(recursive: true);
-    final safeId = book.bookId.replaceAll(RegExp(r'[^\w\-]'), '_');
-    final file = File('${dir.path}/$safeId.json');
+  Future<Directory> _dir(String name) async {
+    final d = Directory('${(await getApplicationDocumentsDirectory()).path}/$name');
+    await d.create(recursive: true);
+    return d;
+  }
+
+  static String _safe(String id) => id.replaceAll(RegExp(r'[^\w\-]'), '_');
+
+  /// Copies a picked PDF into app storage. The id is derived from the name and
+  /// size, so picking the same file again resumes its conversion.
+  Future<({String path, String bookId, String title})> preparePdf(XFile f) async {
+    final name = f.name.replaceAll(RegExp(r'\.pdf$', caseSensitive: false), '');
+    final size = await f.length();
+    final slug = name.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '-').replaceAll(RegExp(r'^-|-$'), '').toLowerCase();
+    final hash = (name.codeUnits.fold<int>(7, (h, c) => (h * 31 + c) & 0x7fffffff)).toRadixString(36);
+    final bookId = 'pdf-${slug.isEmpty ? '' : '${slug.length > 24 ? slug.substring(0, 24) : slug}-'}$hash-$size';
+    final target = File('${(await _dir('pdfs')).path}/${_safe(bookId)}.pdf');
+    if (!await target.exists() || await target.length() != size) {
+      await f.saveTo(target.path);
+    }
+    return (path: target.path, bookId: bookId, title: name.isEmpty ? 'كتاب' : name);
+  }
+
+  Future<BookEntry> _register(BookDocument book, String raw) async {
+    final file = File('${(await _dir('books')).path}/${_safe(book.bookId)}.json');
     await file.writeAsString(raw);
-
     final entry = BookEntry(bookId: book.bookId, title: book.title, source: BookSource.imported, path: file.path);
     final list = _imported()..removeWhere((e) => e.bookId == book.bookId);
     list.insert(0, entry);
@@ -128,11 +152,35 @@ class BookLibrary {
     return entry;
   }
 
+  /// Saves a book converted on the phone into the library.
+  Future<BookEntry> saveConverted(BookDocument book) => _register(book, jsonEncode(book.toJson()));
+
+  /// Imports a book.json picked from the phone; throws FormatException if invalid.
+  Future<BookEntry> importJson(XFile f) async {
+    final raw = utf8.decode(await f.readAsBytes(), allowMalformed: true);
+    final BookDocument book;
+    try {
+      book = await compute(_parseBook, raw);
+    } catch (_) {
+      throw const FormatException('الملف ليس كتاباً صالحاً (PDF أو book.json)');
+    }
+    if (book.blocks.isEmpty) throw const FormatException('الملف لا يحتوي على نصوص');
+    return _register(book, raw);
+  }
+
   Future<void> removeImported(BookEntry e) async {
     if (e.source != BookSource.imported) return;
     try {
       final f = File(e.path!);
       if (await f.exists()) await f.delete();
+    } catch (_) {}
+    // Books converted on the phone: remove their PDF copy and page cache too.
+    try {
+      final docs = (await getApplicationDocumentsDirectory()).path;
+      final pdf = File('$docs/pdfs/${_safe(e.bookId)}.pdf');
+      if (await pdf.exists()) await pdf.delete();
+      final cache = Directory('$docs/convert_cache/${e.bookId}');
+      if (await cache.exists()) await cache.delete(recursive: true);
     } catch (_) {}
     await _saveImported(_imported()..removeWhere((x) => x.bookId == e.bookId));
   }

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:pdfrx/pdfrx.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/book_models.dart';
@@ -10,6 +11,7 @@ import 'theme/reader_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await pdfrxFlutterInitialize(); // PDF engine, used to convert PDFs on the phone
   final prefs = await SharedPreferences.getInstance();
   final storage = await ReaderStorageService.create();
   runApp(BookReaderApp(storage: storage, library: BookLibrary(prefs)));

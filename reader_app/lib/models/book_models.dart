@@ -159,7 +159,7 @@ class BookDocument {
   /// Supports `{page}` and zero-padded `{page:04d}` placeholders.
   String? pageImagePath(int page) {
     final pattern = pageImagePattern;
-    if (pattern == null || pattern.isEmpty) return null;
+    if (pattern == null || pattern.isEmpty || pattern.startsWith('pdf:')) return null;
     final path = pattern.replaceAllMapped(RegExp(r'\{page(?::0?(\d+)d)?\}'), (m) {
       final width = int.tryParse(m.group(1) ?? '') ?? 0;
       return page.toString().padLeft(width, '0');

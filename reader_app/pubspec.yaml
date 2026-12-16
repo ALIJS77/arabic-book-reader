@@ -15,6 +15,12 @@ dependencies:
   file_selector: ^1.0.3
   path_provider: ^2.1.4
   url_launcher: ^6.3.0
+  pdfrx: ^3.7.0
+  # On-device OCR (Tesseract) — pinned to a reviewed commit.
+  tesseract_ocr:
+    git:
+      url: https://github.com/arrrrny/tesseract_ocr
+      ref: 275a7f8b26ddef455a9e65df8f63cbfa7a44bbff
 
 dev_dependencies:
   flutter_test:
@@ -26,6 +32,8 @@ flutter:
   assets:
     - assets/books/
     - assets/pages/
+    - assets/tessdata_config.json
+    - assets/tessdata/
   fonts:
     - family: Amiri
       fonts:

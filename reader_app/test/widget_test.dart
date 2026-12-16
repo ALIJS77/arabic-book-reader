@@ -4,8 +4,51 @@ import 'package:book_reader/data/sample_book.dart';
 import 'package:book_reader/models/book_models.dart';
 import 'package:book_reader/services/book_search.dart';
 import 'package:book_reader/services/page_index.dart';
+import 'package:book_reader/services/pdf_converter.dart';
 
 void main() {
+  test('hOCR parsing keeps lines, words, paragraphs and confidence', () {
+    final hocr = _hocrPage([
+      _hocrLine(1, 40, 30, 'كتاب الاختبار'),
+      _hocrLine(2, 300, 60, 'الفصل الأول') ,
+      _hocrLine(3, 400, 40, 'هذه فقرة طويلة &amp; فيها') + _hocrLine(4, 445, 40, 'سطر ثان من الفقرة.'),
+    ]);
+    final lines = parseHocr(hocr);
+    expect(lines.length, 4);
+    expect(lines[2].text, 'هذه فقرة طويلة & فيها');
+    expect(lines[2].par, lines[3].par);
+    expect(lines[1].par, isNot(lines[2].par));
+    expect(lines[0].conf, 91);
+    expect(lines[1].y1 - lines[1].y0, 60);
+  });
+
+  test('page structure: running header and page numbers removed, heading, paragraph, footnote', () {
+    final pages = <OcrPage>[];
+    for (var p = 1; p <= 4; p++) {
+      final lines = <OcrLine>[
+        OcrLine('كتاب الاختبار', 600, 40, 1200, 70, 1, 95), // running header
+        if (p == 1) OcrLine('الفصل الأول', 600, 300, 1200, 360, 2, 95),
+        OcrLine('هذه فقرة من الصفحة $p تمتد على أكثر من سطر', 100, 400, 1700, 440, 3, 95),
+        OcrLine('وهذا السطر الثاني منها.', 100, 445, 1700, 485, 3, 95),
+        OcrLine('فقرة ثانية قصيرة في الصفحة.', 100, 520, 1700, 560, 4, 95),
+        OcrLine('(1) حاشية صغيرة في أسفل الصفحة', 100, 2200, 1700, 2228, 5, 95),
+        OcrLine('تكملة الحاشية', 100, 2232, 1700, 2260, 5, 95),
+        OcrLine('${p + 10}', 850, 2500, 950, 2540, 6, 95), // printed page number
+      ];
+      pages.add(OcrPage(p, 1800, 2600, lines));
+    }
+    final book = buildBook(pages, bookId: 'b', title: 't', totalPages: 4);
+    final texts = book.blocks.map((b) => b.text).toList();
+    expect(texts.where((t) => t.contains('كتاب الاختبار')), isEmpty);
+    expect(book.blocks.first.type, BookBlockType.heading);
+    expect(book.blocks[1].text, 'هذه فقرة من الصفحة 1 تمتد على أكثر من سطر وهذا السطر الثاني منها.');
+    expect(book.blocks.where((b) => b.type == BookBlockType.footnote).length, 4);
+    final marker = book.blocks.firstWhere((b) => b.type == BookBlockType.pageMarker);
+    expect(marker.page, 2);
+    expect(marker.printedPage, '12');
+    expect(texts.where((t) => t.trim() == '12'), isEmpty);
+  });
+
   test('book.json round-trip and tolerant parsing', () {
     final book = BookDocument.fromJson({
       'book_id': 'x',
@@ -44,3 +87,16 @@ void main() {
     expect(normalizeArabic('إلى'), 'الي');
   });
 }
+
+
+String _hocrLine(int id, int y, int h, String words) {
+  final ws = words.split(' ');
+  final spans = [
+    for (var i = 0; i < ws.length; i++)
+      "<span class='ocrx_word' id='w_${id}_$i' title='bbox 100 $y 200 ${y + h}; x_wconf 91'>${ws[i]}</span>"
+  ];
+  return "<span class='ocr_line' id='line_$id' title=\"bbox 100 $y 1700 ${y + h}; baseline 0 -5; x_size $h\">${spans.join(' ')}</span>";
+}
+
+String _hocrPage(List<String> pars) => "<div class='ocr_page' title='bbox 0 0 1800 2600'><div class='ocr_carea'>"
+    "${pars.map((p) => "<p class='ocr_par' dir='rtl'>$p</p>").join()}</div></div>";

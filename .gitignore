@@ -8,3 +8,4 @@ reader_app/ios/
 reader_app/.flutter-plugins*
 reader_app/pubspec.lock
 reader_app/.metadata
+*.traineddata
