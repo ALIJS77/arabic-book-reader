@@ -85,9 +85,9 @@ void main() {
     expect(b.source!.length, 2);
     expect(b.source!.first.y0, closeTo(0.15, 1e-9));
     final r = b.lineRanges()!;
-    expect(b.text.substring(r[1].\$1, r[1].\$2), 'والسطر الثاني منها.');
+    expect(b.text.substring(r[1].$1, r[1].$2), 'والسطر الثاني منها.');
     // correcting a line and round-tripping through JSON
-    final fixed = b.copyWith(text: b.text.replaceRange(r[0].\$1, r[0].\$2, 'السطر الاول المصحح'), edited: true);
+    final fixed = b.copyWith(text: b.text.replaceRange(r[0].$1, r[0].$2, 'السطر الاول المصحح'), edited: true);
     final back = BookBlock.fromJson(fixed.toJson());
     expect(back.edited, true);
     expect(back.source!.length, 2);
