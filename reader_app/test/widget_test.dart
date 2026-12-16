@@ -5,6 +5,7 @@ import 'package:book_reader/models/book_models.dart';
 import 'package:book_reader/services/book_search.dart';
 import 'package:book_reader/services/page_index.dart';
 import 'package:book_reader/services/pdf_converter.dart';
+import 'package:book_reader/services/deep_check.dart';
 import 'package:book_reader/services/quran_check.dart';
 import 'package:book_reader/services/word_check.dart';
 
@@ -181,6 +182,28 @@ void main() {
       expect(c.isSuspicious('والله', 90), false);
       expect(c.suggestions('اللة').first, 'الله');
     });
+  });
+
+  test('deep check: majority corrects a confidently-wrong word; disagreement is flagged; agreement confirmed', () {
+    final dict = ArabicDictionary.fromFrequencies({'العلم': 300, 'نور': 300, 'والجهل': 100, 'ظلام': 100});
+    // The engine was "confident" (92) about the wrong word «نوز».
+    final page = OcrPage(1, 1000, 2000, [OcrLine('العلم نوز والجهل ظلام', 100, 300, 900, 340, 1, 92, wc: [96, 92, 95, 90])]);
+    final book = buildBook([page], bookId: 'd', title: 't', totalPages: 1);
+    final c = WordChecker(dict, book);
+    OcrPage reading(String text) => OcrPage(1, 2000, 4000, [OcrLine(text, 200, 600, 1800, 680, 1, 90)]);
+    final r = voteOnPage(book, 1, [
+      reading('العلم نور والجهل ظلام'),
+      reading('العلم نور والجهل طلام'),
+      reading('العلم نور والجهل ظلام'),
+    ], c);
+    expect(r.changes.length, 1);
+    expect(r.changes.single.token.text, 'نوز');
+    expect(r.changes.single.newWord, 'نور');
+    expect(r.changes.single.accepted, true);
+    // «ظلام»: 2 of 3 readings agree with the text → not changed
+    expect(r.changes.any((x) => x.token.text == 'ظلام'), false);
+    applyChanges(book, r.changes);
+    expect(book.blocks.single.text, 'العلم نور والجهل ظلام');
   });
 
   test('page image pattern', () {

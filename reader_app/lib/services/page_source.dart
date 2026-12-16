@@ -177,17 +177,49 @@ class Rereader {
     return out;
   }
 
-  /// Reads a whole page again at a higher resolution.
-  static Future<OcrPage> rereadPage(PageSource src, int page, {String lang = 'ara'}) async {
-    final img = await src.render(page, width: 2600);
+  /// Reads a whole page again ([width] px wide, Tesseract layout mode [psm],
+  /// optionally in high-contrast grayscale).
+  static Future<OcrPage> rereadPage(
+    PageSource src,
+    int page, {
+    String lang = 'ara',
+    double width = 2600,
+    String psm = '3',
+    bool contrast = false,
+  }) async {
+    var img = await src.render(page, width: width);
     if (img == null) throw 'تعذر عرض الصفحة الأصلية';
+    if (contrast) {
+      final hi = await _highContrast(img);
+      img.dispose();
+      img = hi;
+    }
     final w = img.width.toDouble(), h = img.height.toDouble();
     try {
-      final hocr = await _ocr(img, psm: '3', lang: lang, hocr: true);
+      final hocr = await _ocr(img, psm: psm, lang: lang, hocr: true);
       return OcrPage(page, w, h, parseHocr(hocr));
     } finally {
       img.dispose();
     }
+  }
+
+  /// Grayscale with stronger contrast: faint or uneven scans read better.
+  static Future<ui.Image> _highContrast(ui.Image src) async {
+    const c = 1.7;
+    const o = (1 - c) * 128;
+    const m = <double>[
+      0.299 * c, 0.587 * c, 0.114 * c, 0, o, //
+      0.299 * c, 0.587 * c, 0.114 * c, 0, o, //
+      0.299 * c, 0.587 * c, 0.114 * c, 0, o, //
+      0, 0, 0, 1, 0,
+    ];
+    final rec = ui.PictureRecorder();
+    final canvas = ui.Canvas(rec);
+    canvas.drawImage(src, ui.Offset.zero, ui.Paint()..colorFilter = const ui.ColorFilter.matrix(m));
+    final pic = rec.endRecording();
+    final out = await pic.toImage(src.width, src.height);
+    pic.dispose();
+    return out;
   }
 
   /// Builds the new blocks for [page] from a re-read. For books converted on

@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/book_models.dart';
+import '../services/deep_check.dart';
 import '../services/page_index.dart';
 import '../services/page_source.dart';
 import '../services/quran_check.dart';
@@ -331,7 +333,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _afterEdit(String message) async {
+  Future<void> _afterEdit(String? message) async {
     setState(() {
       _index = PageIndex(book);
       _computeFootnoteFlags();
@@ -340,7 +342,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     });
     try {
       await widget.onSave?.call(book);
-      _toast(message);
+      if (message != null) _toast(message);
     } catch (e) {
       _toast('تعذر حفظ التصحيح: $e');
     }
@@ -351,6 +353,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Future<void> _recheckPage(int page) async {
     final src = _pageSource;
     if (src == null) return;
+    if (book.blocks.any((b) => b.page == page && b.source != null)) {
+      await _runDeepCheck([page]);
+      return;
+    }
     final nav = Navigator.of(_ctx, rootNavigator: true);
     showDialog<void>(
       context: _ctx,
@@ -470,6 +476,191 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     await _afterEdit('تم تحديث الصفحة $page ✓');
     final idx = _index.indexForPage(page);
     if (idx != null) await _jumpToIndex(idx);
+  }
+
+  /// Rule 8: reads each page several times, votes on every word, saves the
+  /// confidences, then proposes the corrections (nothing changes unapproved).
+  Future<void> _runDeepCheck(List<int> pages) async {
+    final src = _pageSource;
+    if (src == null || pages.isEmpty) return;
+    final lang = book.ocrLang ?? 'ara+eng';
+    final msg = ValueNotifier<String>('أبدأ…');
+    var cancelled = false;
+    final nav = Navigator.of(_ctx, rootNavigator: true);
+    showDialog<void>(
+      context: _ctx,
+      barrierDismissible: false,
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: Text('فحص عميق – مقارنة ${deepPasses.length} قراءات'),
+          content: ValueListenableBuilder<String>(
+            valueListenable: msg,
+            builder: (_, m, __) => Row(children: [
+              const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
+              const SizedBox(width: 16),
+              Expanded(child: Text(m)),
+            ]),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                cancelled = true;
+                msg.value = 'أوقف بعد الصفحة الحالية…';
+              },
+              child: const Text('إيقاف'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final all = <WordChange>[];
+    var uncertain = 0, solid = 0, done = 0;
+    final started = DateTime.now();
+    String? error;
+    try {
+      final checker = _checker ?? WordChecker(await ArabicDictionary.load(), book);
+      _checker ??= checker;
+      for (final p in pages) {
+        if (cancelled) break;
+        final r = await deepCheckPage(book, p, src, checker, lang: lang, onPass: (k, n) {
+          if (cancelled) return;
+          var eta = '';
+          if (done > 0) {
+            final per = DateTime.now().difference(started).inSeconds / done;
+            final left = (per * (pages.length - done)).round();
+            eta = '\nالمتبقي تقريباً: ${left ~/ 60} د ${left % 60} ث';
+          }
+          msg.value = 'صفحة $p (${done + 1} من ${pages.length})\nالقراءة $k من $n$eta';
+        });
+        all.addAll(r.changes);
+        uncertain += r.uncertain;
+        solid += r.solid;
+        done++;
+      }
+    } catch (e) {
+      error = '$e';
+    }
+    nav.pop();
+    msg.dispose();
+    if (!mounted) return;
+    await _afterEdit(null); // saves the new confidences (text unchanged)
+    final summary = 'فحصت $done صفحة: $solid كلمة مؤكدة، ${all.length} تصحيح مقترح، $uncertain تحتاج مراجعتك (تحتها خط).'
+        '${error != null ? '\nتوقف بسبب: $error' : ''}';
+    if (all.isEmpty) {
+      await showDialog<void>(
+        context: _ctx,
+        builder: (ctx) => AlertDialog(
+          title: const Text('نتيجة الفحص العميق'),
+          content: Text(summary),
+          actions: [
+            if (uncertain > 0)
+              TextButton(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _openReview();
+                },
+                child: const Text('راجع المشكوك فيه'),
+              ),
+            FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('حسناً')),
+          ],
+        ),
+      );
+      return;
+    }
+    final apply = await showDialog<bool>(
+      context: _ctx,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('تصحيحات اتفقت عليها أغلب القراءات'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                Text(summary, style: const TextStyle(fontSize: 13)),
+                const SizedBox(height: 8),
+                for (final c in all)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: c.accepted,
+                    onChanged: (v) => setLocal(() => c.accepted = v ?? false),
+                    title: Text('${c.token.text}  ←  ${c.newWord}', style: const TextStyle(fontSize: 18)),
+                    subtitle: Text('صفحة ${book.blocks[c.blockIndex].page}'),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('طبّق المختار')),
+          ],
+        ),
+      ),
+    );
+    if (apply != true || !mounted) return;
+    final n = all.where((c) => c.accepted).length;
+    applyChanges(book, all);
+    await _afterEdit('تم تصحيح $n كلمة ✓');
+  }
+
+  /// Asks which pages to deep-check.
+  Future<void> _askDeepCheck() async {
+    if (_pageSource == null) {
+      _toast('الفحص العميق يحتاج الكتاب الأصلي (الكتب المحوّلة داخل التطبيق)');
+      return;
+    }
+    final from = TextEditingController(text: '${_currentPage.value}');
+    final to = TextEditingController(text: '${math.min(_currentPage.value + 9, book.totalPages)}');
+    final ok = await showDialog<bool>(
+      context: _ctx,
+      builder: (ctx) => AlertDialog(
+        title: const Text('فحص عميق'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('تُقرأ كل صفحة ${deepPasses.length} مرات بطرق مختلفة وتُقارن الكلمات بينها. '
+                'يستغرق تقريباً ١٠–٢٠ ثانية للصفحة.'),
+            const SizedBox(height: 12),
+            Row(children: [
+              Expanded(
+                child: TextField(
+                  controller: from,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'من صفحة', border: OutlineInputBorder()),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: to,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'إلى صفحة', border: OutlineInputBorder()),
+                ),
+              ),
+            ]),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('ابدأ')),
+        ],
+      ),
+    );
+    final a = int.tryParse(toWesternDigits(from.text.trim())) ?? 1;
+    final b = int.tryParse(toWesternDigits(to.text.trim())) ?? a;
+    from.dispose();
+    to.dispose();
+    if (ok != true) return;
+    final pages = [
+      for (final p in _index.availablePages)
+        if (p >= math.min(a, b) && p <= math.max(a, b) && book.blocks.any((x) => x.page == p && x.source != null)) p,
+    ];
+    if (pages.isEmpty) {
+      _toast('لا توجد صفحات قابلة للفحص في هذا النطاق');
+      return;
+    }
+    await _runDeepCheck(pages);
   }
 
   /// List of all suspicious words; tapping one opens it for checking.
@@ -820,6 +1011,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               case 'quran':
                 _openQuranCheck();
                 break;
+              case 'deep':
+                _askDeepCheck();
+                break;
               case 'mark':
                 final next = _prefs.copyWith(markSuspicious: !_prefs.markSuspicious);
                 setState(() => _prefs = next);
@@ -828,6 +1022,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             }
           },
           itemBuilder: (ctx) => [
+            const PopupMenuItem(
+              value: 'deep',
+              child: ListTile(leading: Icon(Icons.fact_check_outlined), title: Text('فحص عميق (مقارنة ٣ قراءات)')),
+            ),
             const PopupMenuItem(
               value: 'quran',
               child: ListTile(leading: Icon(Icons.menu_book), title: Text('تدقيق الآيات وأسماء الله')),
