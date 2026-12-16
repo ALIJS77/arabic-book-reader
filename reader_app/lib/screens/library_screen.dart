@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/book_library.dart';
@@ -61,8 +62,23 @@ class _LibraryScreenState extends State<LibraryScreen> {
       ),
     );
     if (go == true) {
-      final ok = await launchUrl(Uri.parse(u.apkUrl), mode: LaunchMode.externalApplication);
-      if (!ok && mounted) _snack('تعذر فتح رابط التحميل');
+      var ok = false;
+      try {
+        ok = await launchUrl(Uri.parse(u.apkUrl), mode: LaunchMode.externalApplication);
+      } catch (_) {}
+      if (!ok) {
+        // Fallback: copy the link so it can be pasted into the browser.
+        await Clipboard.setData(ClipboardData(text: u.apkUrl));
+        if (!mounted) return;
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('افتح الرابط في المتصفح'),
+            content: SelectableText('تم نسخ رابط التحديث. الصقه في المتصفح لتحميله:\n\n${u.apkUrl}'),
+            actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('حسناً'))],
+          ),
+        );
+      }
     }
   }
 

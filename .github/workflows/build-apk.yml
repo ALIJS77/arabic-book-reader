@@ -48,7 +48,10 @@ jobs:
           # Internet access for the in-app update check (release builds need it explicitly)
           grep -q 'android.permission.INTERNET' android/app/src/main/AndroidManifest.xml || \
             sed -i '0,/<application/s//<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' android/app/src/main/AndroidManifest.xml
-          grep -n "INTERNET\|android:label" android/app/src/main/AndroidManifest.xml
+          # Android 11+: declare that the app opens https links (needed to launch the browser for updates)
+          grep -q 'android:scheme="https"' android/app/src/main/AndroidManifest.xml || \
+            sed -i 's#</manifest>#    <queries>\n        <intent>\n            <action android:name="android.intent.action.VIEW"/>\n            <data android:scheme="https"/>\n        </intent>\n    </queries>\n</manifest>#' android/app/src/main/AndroidManifest.xml
+          grep -n "INTERNET\|android:label\|scheme" android/app/src/main/AndroidManifest.xml
 
       - name: Use a fixed signing key (so new versions install over old ones)
         run: |
