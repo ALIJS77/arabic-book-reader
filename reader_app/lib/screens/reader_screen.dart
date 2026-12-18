@@ -8,6 +8,7 @@ import '../models/book_models.dart';
 import '../services/deep_check.dart';
 import '../services/page_index.dart';
 import '../services/page_source.dart';
+import '../services/learning_store.dart';
 import '../services/quran_check.dart';
 import '../services/text_repair.dart';
 import '../services/word_check.dart';
@@ -19,6 +20,7 @@ import '../widgets/dialogs.dart';
 import '../widgets/original_page_viewer.dart';
 import '../widgets/search_sheet.dart';
 import '../widgets/verify_sheet.dart';
+import 'review_screen.dart';
 
 class ReaderScreen extends StatefulWidget {
   final BookDocument book;
@@ -1000,6 +1002,29 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     }
   }
 
+  /// Review & teach: word by word, original vs new reading.
+  Future<void> _openTeach() async {
+    final checker = _checker ?? WordChecker(await ArabicDictionary.load(), book);
+    _checker ??= checker;
+    final learned = await LearningStore.load();
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: ReviewScreen(
+          book: book,
+          source: _pageSource,
+          checker: checker,
+          learned: learned,
+          ocrLang: book.ocrLang ?? 'ara+eng',
+          fromBlock: _activeIndex,
+          onSave: () async => widget.onSave?.call(book),
+        ),
+      ),
+    ));
+    if (mounted) await _afterEdit(null);
+  }
+
   void _showRules() {
     showDialog<void>(
       context: _ctx,
@@ -1169,6 +1194,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               case 'repair':
                 _openRepair();
                 break;
+              case 'teach':
+                _openTeach();
+                break;
               case 'mark':
                 final next = _prefs.copyWith(markSuspicious: !_prefs.markSuspicious);
                 setState(() => _prefs = next);
@@ -1177,6 +1205,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             }
           },
           itemBuilder: (ctx) => [
+            const PopupMenuItem(
+              value: 'teach',
+              child: ListTile(leading: Icon(Icons.school_outlined), title: Text('مراجعة وتعليم الكلمات')),
+            ),
             const PopupMenuItem(
               value: 'deep',
               child: ListTile(leading: Icon(Icons.fact_check_outlined), title: Text('فحص عميق (مقارنة ٣ قراءات)')),

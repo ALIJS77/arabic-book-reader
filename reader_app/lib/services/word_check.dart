@@ -22,6 +22,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/book_models.dart';
+import 'learning_store.dart';
 import 'pdf_converter.dart';
 
 const checkingRulesText = '''
@@ -362,7 +363,9 @@ class WordChecker {
   /// Known words that look the same apart from dots (best first).
   List<String> suggestions(String word, {int max = 6}) {
     final n = normWord(word);
-    if (n.length < 2 || !_arabicLetter.hasMatch(n)) return const [];
+    if (n.length < 2 || !_arabicLetter.hasMatch(n)) {
+      return [for (final c in LearningStore.current?.correctionsFor(word) ?? const <LearnedCorrection>[]) c.right];
+    }
     final scores = <String, double>{};
     void addFrom(String key, String prefix) {
       for (final c in [...?dict.bySkeleton[key], ...?bookBySkeleton[key]]) {
@@ -376,6 +379,18 @@ class WordChecker {
     for (final p in _prefixes) {
       if (n.length - p.length >= 2 && n.startsWith(p)) addFrom(skeleton(n.substring(p.length)), p);
     }
+    // Letters that YOUR scans are known to confuse (learned from corrections).
+    final learned = LearningStore.current;
+    if (learned != null) {
+      for (var i = 0; i < n.length; i++) {
+        for (final b in learned.confusedWith(n[i])) {
+          final cand = n.substring(0, i) + b + n.substring(i + 1);
+          if (isKnown(cand)) {
+            scores[cand] = math.max(scores[cand] ?? -1, _score(cand) + 1.5 + math.log(1 + learned.confusion(n[i], b)));
+          }
+        }
+      }
+    }
     // One extra letter read by mistake (e.g. a stray mark read as a letter).
     for (var i = 0; i < n.length && n.length > 2; i++) {
       final d = n.substring(0, i) + n.substring(i + 1);
@@ -383,6 +398,11 @@ class WordChecker {
     }
     final ranked = scores.keys.toList()..sort((a, b) => scores[b]!.compareTo(scores[a]!));
     final out = ranked.take(max).map((w) => dict.display[w] ?? w).toList();
+    if (learned != null) {
+      final taught = [for (final c in learned.correctionsFor(word)) c.right];
+      out.removeWhere(taught.contains);
+      out.insertAll(0, taught); // what you taught comes first
+    }
     final name = nameFix(word, 100);
     if (name != null) {
       out.remove(name);
@@ -408,6 +428,11 @@ class WordChecker {
     final n = normWord(word);
     if (n.isEmpty || confirmed.contains(n)) return false;
     if (nameFix(word, conf) != null) return true; // rule 7
+    final learned = LearningStore.current;
+    if (learned != null) {
+      if (learned.correctionsFor(n).isNotEmpty) return true; // you taught it is a misreading
+      if (learned.isTrusted(n) && conf >= 40) return false; // you said it is correct
+    }
     final hasArabic = _arabicLetter.hasMatch(n);
     if (hasArabic && (_latinLetter.hasMatch(n) || _digit.hasMatch(n))) return true;
     if (conf < 65) return true;
@@ -531,6 +556,7 @@ void applyChanges(BookDocument book, List<WordChange> changes) {
   final byBlock = <int, List<WordChange>>{};
   for (final c in changes.where((c) => c.accepted)) {
     (byBlock[c.blockIndex] ??= []).add(c);
+    LearningStore.current?.learn(c.token.text, c.newWord); // approved corrections teach the app
   }
   byBlock.forEach((i, list) {
     list.sort((a, b) => b.token.start.compareTo(a.token.start)); // right-to-left so ranges stay valid
@@ -541,4 +567,25 @@ void applyChanges(BookDocument book, List<WordChange> changes) {
     }
     book.blocks[i] = b;
   });
+}
+
+
+/// Applies corrections you confirmed enough times ([LearningStore.autoApplyAfter])
+/// and never rejected. Returns how many words were changed.
+int applyLearned(BookDocument book, LearningStore learned) {
+  var count = 0;
+  for (var i = 0; i < book.blocks.length; i++) {
+    var b = book.blocks[i];
+    if (b.type == BookBlockType.pageMarker) continue;
+    final tokens = tokenize(b).reversed; // right to left keeps ranges valid
+    for (final t in tokens) {
+      if (book.confirmedWords.contains(normWord(t.text))) continue;
+      final fix = learned.autoFix(t.text);
+      if (fix == null) continue;
+      b = replaceWord(b, t, fix);
+      count++;
+    }
+    book.blocks[i] = b;
+  }
+  return count;
 }

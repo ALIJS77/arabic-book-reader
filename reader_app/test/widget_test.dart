@@ -6,6 +6,7 @@ import 'package:book_reader/services/book_search.dart';
 import 'package:book_reader/services/page_index.dart';
 import 'package:book_reader/services/pdf_converter.dart';
 import 'package:book_reader/services/deep_check.dart';
+import 'package:book_reader/services/learning_store.dart';
 import 'package:book_reader/services/quran_check.dart';
 import 'package:book_reader/services/text_repair.dart';
 import 'package:book_reader/services/word_check.dart';
@@ -282,6 +283,55 @@ void main() {
       expect(book.blocks.length, 2);
       expect(book.blocks[1].type, BookBlockType.poetry);
       expect(book.blocks[1].text.split('\n').length, 2);
+    });
+  });
+
+  group('learning from your answers', () {
+    tearDown(() => LearningStore.current = null);
+
+    test('a correction is proposed, auto-applied after 2 confirmations, stopped by a rejection', () async {
+      final L = LearningStore.memory();
+      LearningStore.current = L;
+      await L.learn('كناب', 'كتاب');
+      expect(L.correctionsFor('كناب').first.right, 'كتاب');
+      expect(L.autoFix('كناب'), isNull); // once: only proposed
+      await L.learn('كناب', 'كتاب');
+      expect(L.autoFix('كناب'), 'كتاب'); // twice: applied automatically
+      await L.reject('كناب', 'كتاب');
+      expect(L.autoFix('كناب'), isNull); // you said no once: ask again
+    });
+
+    test('taught words: misreading is suspicious and its correction comes first; trusted word is not', () async {
+      final L = LearningStore.memory();
+      LearningStore.current = L;
+      final dict = ArabicDictionary.fromFrequencies({'كتاب': 100, 'الصلوة': 1});
+      final c = WordChecker(dict, BookDocument(bookId: 'l', title: '', language: 'ar', totalPages: 1, blocks: []));
+      await L.learn('كناب', 'كتاب');
+      expect(c.isSuspicious('كناب', 99), true);
+      expect(c.suggestions('كناب').first, 'كتاب');
+      await L.trust('السموات'); // an old spelling you confirmed
+      expect(c.isSuspicious('السموات', 70), false);
+    });
+
+    test('letter confusions learned from corrections fix words never seen before', () async {
+      final L = LearningStore.memory();
+      LearningStore.current = L;
+      await L.learn('الكتام', 'الكتاب'); // «ب» read as «م»
+      await L.learn('الصحام', 'الصحاب');
+      final dict = ArabicDictionary.fromFrequencies({'حساب': 200});
+      final c = WordChecker(dict, BookDocument(bookId: 'l', title: '', language: 'ar', totalPages: 1, blocks: []));
+      expect(c.suggestions('حسام'), contains('حساب'));
+    });
+
+    test('confirmed corrections are applied to a new book', () async {
+      final L = LearningStore.memory();
+      await L.learn('كناب', 'كتاب');
+      await L.learn('كناب', 'كتاب');
+      final book = BookDocument(bookId: 'n', title: '', language: 'ar', totalPages: 1, blocks: [
+        BookBlock(id: 'p001_b001', page: 1, type: BookBlockType.paragraph, text: 'هذا كناب مفيد، وكناب آخر.'),
+      ]);
+      expect(applyLearned(book, L), 1); // «وكناب» is another word form: not touched
+      expect(book.blocks.single.text, 'هذا كتاب مفيد، وكناب آخر.');
     });
   });
 

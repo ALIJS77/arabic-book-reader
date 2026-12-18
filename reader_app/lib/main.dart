@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'models/book_models.dart';
 import 'screens/library_screen.dart';
 import 'services/book_library.dart';
+import 'services/learning_store.dart';
 import 'services/reader_storage_service.dart';
 import 'theme/reader_theme.dart';
 
@@ -14,6 +15,7 @@ Future<void> main() async {
   await pdfrxFlutterInitialize(); // PDF engine, used to convert PDFs on the phone
   final prefs = await SharedPreferences.getInstance();
   final storage = await ReaderStorageService.create();
+  await LearningStore.load(); // what you taught the word helper
   runApp(BookReaderApp(storage: storage, library: BookLibrary(prefs)));
 }
 

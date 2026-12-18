@@ -4,6 +4,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../models/book_models.dart';
 import '../services/book_library.dart';
+import '../services/learning_store.dart';
+import '../services/word_check.dart';
 import 'convert_screen.dart';
 import '../services/reader_storage_service.dart';
 import '../services/update_service.dart';
@@ -127,8 +129,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
         );
         if (book == null) return;
+        // Corrections you confirmed before are applied to the new book.
+        final fixed = applyLearned(book, await LearningStore.load());
         final entry = await widget.library.saveConverted(book);
-        _snack('تم تحويل: ${entry.title}');
+        _snack('تم تحويل: ${entry.title}${fixed > 0 ? ' · طبّقت $fixed تصحيحاً تعلّمته منك' : ''}');
         _refresh();
         await _open(entry);
       } else {
