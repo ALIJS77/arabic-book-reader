@@ -16,8 +16,8 @@ import '../widgets/region_image.dart';
 
 class _Item {
   final int block;
-  final int start;
-  final String text;
+  int start;
+  String text;
   String? proposed; // a correction you taught before
   _Item(this.block, this.start, this.text, [this.proposed]);
 }
@@ -31,6 +31,9 @@ class ReviewScreen extends StatefulWidget {
   final int fromBlock;
   final Future<void> Function() onSave;
 
+  /// Page mode: every word of this page, in reading order (not only suspicious ones).
+  final int? page;
+
   const ReviewScreen({
     super.key,
     required this.book,
@@ -40,6 +43,7 @@ class ReviewScreen extends StatefulWidget {
     required this.ocrLang,
     required this.fromBlock,
     required this.onSave,
+    this.page,
   });
 
   @override
@@ -55,6 +59,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
   final _typed = TextEditingController();
   int _confirmed = 0, _corrected = 0;
   Timer? _saveTimer;
+  late int? _page = widget.page;
 
   BookDocument get book => widget.book;
   LearningStore get L => widget.learned;
@@ -74,6 +79,20 @@ class _ReviewScreenState extends State<ReviewScreen> {
   }
 
   void _buildQueue() {
+    final page = _page;
+    if (page != null) {
+      // Every word of the page in reading order.
+      for (var i = 0; i < book.blocks.length; i++) {
+        final b = book.blocks[i];
+        if (b.page != page || b.type == BookBlockType.pageMarker) continue;
+        for (final t in tokenize(b)) {
+          if (normWord(t.text).isEmpty) continue; // punctuation only
+          final taught = L.correctionsFor(t.text);
+          _queue.add(_Item(i, t.start, t.text, taught.isEmpty ? null : taught.first.right));
+        }
+      }
+      return;
+    }
     final n = book.blocks.length;
     final order = [for (var k = 0; k < n; k++) (widget.fromBlock + k) % n]; // from where you are reading
     for (final i in order) {
@@ -121,6 +140,38 @@ class _ReviewScreenState extends State<ReviewScreen> {
   Future<void> _finish() async {
     await widget.onSave();
     if (!mounted) return;
+    final page = _page;
+    if (page != null) {
+      final pages = book.blocks.where((b) => b.type != BookBlockType.pageMarker).map((b) => b.page).toSet().toList()..sort();
+      final nextPage = pages.where((p) => p > page).firstOrNull;
+      final goOn = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('انتهت صفحة $page ✓'),
+          content: Text('أكّدت $_confirmed كلمة، وصحّحت $_corrected.\n'
+              'ما تعلّمته حتى الآن: ${L.correctionCount} تصحيحاً و${L.trustedCount} كلمة صحيحة.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إنهاء')),
+            if (nextPage != null)
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text('الصفحة التالية ($nextPage)')),
+          ],
+        ),
+      );
+      if (goOn == true && nextPage != null && mounted) {
+        setState(() {
+          _page = nextPage;
+          _queue.clear();
+          _pos = 0;
+          _wrongPanel = false;
+          _alternatives = null;
+          _buildQueue();
+        });
+        if (_queue.isEmpty) _finish();
+        return;
+      }
+      if (mounted) Navigator.pop(context);
+      return;
+    }
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -148,7 +199,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
     right = right.trim();
     if (right.isEmpty) return;
     await L.learn(t.text, right);
-    book.blocks[it.block] = replaceWord(book.blocks[it.block], t, right);
+    _replaceAt(it.block, t, right);
     _corrected++;
     _scheduleSave();
 
@@ -164,6 +215,38 @@ class _ReviewScreenState extends State<ReviewScreen> {
         others.add(_Item(i, o.start, o.text, right));
       }
     }
+    if (_page != null) {
+      // Page mode keeps the reading order; same word later on this page gets the proposal.
+      for (final q in _queue.skip(_pos + 1)) {
+        if (normWord(q.text) == wrong) q.proposed = right;
+      }
+      if (others.length >= 2 && L.autoFix(t.text) != null && mounted) {
+        final all = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('أطبّقه على باقي الكتاب؟'),
+            content: Text('أكّدت «${t.text}» ← «$right» أكثر من مرة.\nتوجد ${others.length} مواضع أخرى في الكتاب.'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لا، اسألني لاحقاً')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text('طبّق (${others.length})')),
+            ],
+          ),
+        );
+        if (all == true) {
+          for (final q in others.reversed) {
+            if (_queue.any((x) => x.block == q.block && x.start == q.start)) continue; // still to see on this page
+            final qt = _tokenOf(q);
+            if (qt == null) continue;
+            _replaceAt(q.block, qt, right);
+            _corrected++;
+          }
+          _scheduleSave();
+        }
+      }
+      _next();
+      return;
+    }
+
     // remove queued duplicates of this word and put them right after this card
     final rest = _queue.sublist(_pos + 1).where((q) => normWord(q.text) != wrong).toList();
     final same = _queue.sublist(_pos + 1).where((q) => normWord(q.text) == wrong).toList()
@@ -191,13 +274,60 @@ class _ReviewScreenState extends State<ReviewScreen> {
         for (final q in [...same, ...others].reversed) {
           final qt = _tokenOf(q);
           if (qt == null) continue;
-          book.blocks[q.block] = replaceWord(book.blocks[q.block], qt, right);
+          _replaceAt(q.block, qt, right);
           await L.learn(qt.text, right);
           _corrected++;
         }
         _scheduleSave();
       }
     }
+    _next();
+  }
+
+  /// Replaces a word and keeps the queue in step: the item for this word now
+  /// shows the corrected word, and later words of the paragraph keep their place.
+  void _replaceAt(int block, WordToken t, String right) {
+    final before = book.blocks[block].text.length;
+    book.blocks[block] = replaceWord(book.blocks[block], t, right);
+    final delta = book.blocks[block].text.length - before;
+    for (final q in _queue) {
+      if (q.block != block) continue;
+      if (q.start == t.start) {
+        final nt = tokenize(book.blocks[block]).where((x) => x.start == t.start).firstOrNull;
+        if (nt != null) q.text = nt.text;
+      } else if (q.start > t.start) {
+        q.start += delta;
+      }
+    }
+  }
+
+  void _back() {
+    if (_pos == 0) return;
+    setState(() {
+      _pos--;
+      _wrongPanel = false;
+      _alternatives = null;
+      _typed.clear();
+    });
+  }
+
+  /// Confirms the current word and the rest of its line (page mode).
+  Future<void> _lineCorrect(_Item it, WordToken t) async {
+    final line = t.line;
+    var k = _pos;
+    while (k < _queue.length) {
+      final q = _queue[k];
+      if (q.block != it.block) break;
+      final qt = _tokenOf(q);
+      if (qt == null || qt.line != line || q.proposed != null) break; // stop at a taught correction
+      await L.trust(qt.text);
+      book.confirmedWords.add(normWord(qt.text));
+      book.blocks[q.block] = trustWord(book.blocks[q.block], qt);
+      _confirmed++;
+      k++;
+    }
+    _scheduleSave();
+    setState(() => _pos = k - 1);
     _next();
   }
 
@@ -335,16 +465,21 @@ class _ReviewScreenState extends State<ReviewScreen> {
     final done = _pos >= _queue.length;
     return Scaffold(
       appBar: AppBar(
-        title: Text(done ? 'مراجعة وتعليم' : 'مراجعة وتعليم  ${_pos + 1} / ${_queue.length}'),
+        title: Text(_page != null
+            ? 'صفحة $_page · كلمة ${math.min(_pos + 1, _queue.length)} من ${_queue.length}'
+            : (done ? 'مراجعة وتعليم' : 'مراجعة وتعليم  ${_pos + 1} / ${_queue.length}')),
         actions: [
           IconButton(tooltip: 'ما تعلّمه', icon: const Icon(Icons.school_outlined), onPressed: _showLearned),
         ],
       ),
       body: _queue.isEmpty
-          ? const Center(
+          ? Center(
               child: Padding(
-                padding: EdgeInsets.all(32),
-                child: Text('لا توجد كلمات تحتاج مراجعة الآن ✓\n\nجرّب «فحص عميق» أولاً ليكتشف كلمات أكثر.',
+                padding: const EdgeInsets.all(32),
+                child: Text(
+                    _page != null
+                        ? 'لا توجد كلمات في هذه الصفحة.'
+                        : 'لا توجد كلمات تحتاج مراجعة الآن ✓\n\nجرّب «فحص عميق» أولاً ليكتشف كلمات أكثر.',
                     textAlign: TextAlign.center),
               ),
             )
@@ -380,6 +515,10 @@ class _ReviewScreenState extends State<ReviewScreen> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (_page != null) ...[
+          LinearProgressIndicator(value: (_pos + 1) / _queue.length),
+          const SizedBox(height: 8),
+        ],
         Text('صفحة ${b.page}', style: theme.textTheme.labelMedium),
         const SizedBox(height: 8),
 
@@ -510,8 +649,27 @@ class _ReviewScreenState extends State<ReviewScreen> {
             child: const Text('رجعت عن رأيي: الكلمة كما هي صحيحة'),
           ),
         ],
+        if (_page != null && it.proposed == null && !_wrongPanel && t.line != null) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () => _lineCorrect(it, t),
+            icon: const Icon(Icons.done_all),
+            label: const Text('باقي السطر كله صحيح'),
+          ),
+        ],
         const SizedBox(height: 12),
-        Center(child: TextButton(onPressed: _next, child: const Text('تخطَّ'))),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            TextButton.icon(
+              onPressed: _pos == 0 ? null : _back,
+              icon: const Icon(Icons.chevron_right),
+              label: const Text('السابق'),
+            ),
+            const SizedBox(width: 16),
+            TextButton.icon(onPressed: _next, icon: const Icon(Icons.chevron_left), label: const Text('تخطَّ')),
+          ],
+        ),
       ],
     );
   }

@@ -1002,8 +1002,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     }
   }
 
-  /// Review & teach: word by word, original vs new reading.
-  Future<void> _openTeach() async {
+  /// Review & teach: word by word, original vs new reading. With [page],
+  /// every word of that page in order; otherwise the suspicious words.
+  Future<void> _openTeach({int? page}) async {
     final checker = _checker ?? WordChecker(await ArabicDictionary.load(), book);
     _checker ??= checker;
     final learned = await LearningStore.load();
@@ -1019,6 +1020,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           ocrLang: book.ocrLang ?? 'ara+eng',
           fromBlock: _activeIndex,
           onSave: () async => widget.onSave?.call(book),
+          page: page,
         ),
       ),
     ));
@@ -1197,6 +1199,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               case 'teach':
                 _openTeach();
                 break;
+              case 'teachPage':
+                _openTeach(page: _currentPage.value);
+                break;
               case 'mark':
                 final next = _prefs.copyWith(markSuspicious: !_prefs.markSuspicious);
                 setState(() => _prefs = next);
@@ -1206,8 +1211,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           },
           itemBuilder: (ctx) => [
             const PopupMenuItem(
+              value: 'teachPage',
+              child: ListTile(leading: Icon(Icons.format_list_numbered_rtl), title: Text('تعليم: الصفحة كلمة كلمة')),
+            ),
+            const PopupMenuItem(
               value: 'teach',
-              child: ListTile(leading: Icon(Icons.school_outlined), title: Text('مراجعة وتعليم الكلمات')),
+              child: ListTile(leading: Icon(Icons.school_outlined), title: Text('تعليم: الكلمات المشكوك فيها')),
             ),
             const PopupMenuItem(
               value: 'deep',
