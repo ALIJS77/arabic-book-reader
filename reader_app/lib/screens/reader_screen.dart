@@ -823,7 +823,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                         subtitle: Text(
                           v.fixes.isEmpty
                               ? 'الحروف سليمة – ستُكتب بالتشكيل'
-                              : v.fixes.take(8).map((k) => '${v.tokens[k].text} ← ${v.quranPlain[k]}').join('،  '),
+                              : v.fixes.take(8).map((k) => '${v.tokens[k].text} ← ${v.fixText(k)}').join('،  '),
                           style: const TextStyle(fontSize: 16),
                         ),
                       ),
@@ -889,7 +889,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       for (final t in tokenize(b)) {
         final fixed = repairWord(t.text, checker);
         if (fixed != t.text) {
-          final core = fixed.replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '');
+          final core = fixed.replaceAll(RegExp(r'^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$', unicode: true), '');
           if (core.isNotEmpty) changes.add(WordChange(i, t, core));
         }
       }

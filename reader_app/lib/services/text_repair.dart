@@ -9,7 +9,7 @@ final _marks = RegExp('^[ً-ْٰ]+\$');
 final _startsWithMark = RegExp('^[ً-ْٰ]');
 final _presentationForms = RegExp('[ﭐ-ﷱﷳ-ﷹ﷼-﷽ﹰ-﻿]');
 final _wrongLetters = RegExp('[ہۃ]'); // Urdu heh / teh — signs of a broken font map
-final _edge = RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true);
+final _edge = RegExp(r'^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$', unicode: true);
 
 /// True when a page's text layer is too damaged to trust; the page should be
 /// read from its image (OCR) instead.

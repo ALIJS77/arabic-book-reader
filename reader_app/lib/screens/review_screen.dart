@@ -11,8 +11,10 @@ import 'package:flutter/material.dart';
 import '../models/book_models.dart';
 import '../services/learning_store.dart';
 import '../services/page_source.dart';
+import '../services/quran_check.dart';
 import '../services/word_check.dart';
 import '../widgets/region_image.dart';
+import '../widgets/tashkeel_editor.dart';
 
 class _Item {
   final int block;
@@ -61,6 +63,9 @@ class _ReviewScreenState extends State<ReviewScreen> {
   Timer? _saveTimer;
   late int? _page = widget.page;
 
+  /// Words that are part of a Quran verse → the word as in the Mushaf (with tashkeel).
+  final Map<String, String> _mushaf = {};
+
   BookDocument get book => widget.book;
   LearningStore get L => widget.learned;
 
@@ -68,6 +73,22 @@ class _ReviewScreenState extends State<ReviewScreen> {
   void initState() {
     super.initState();
     _buildQueue();
+    QuranIndex.load().then((q) {
+      if (!mounted) return;
+      final verses = findVerses(book, q);
+      setState(() {
+        for (final v in verses) {
+          for (var k = 0; k < v.tokens.length; k++) {
+            _mushaf['${v.blockIndex}:${v.tokens[k].start}'] = v.quranDiac[k];
+          }
+        }
+      });
+    }).catchError((Object _) {});
+  }
+
+  Future<void> _editTashkeel(_Item it, WordToken t, String word, String? mushaf) async {
+    final r = await showTashkeelEditor(context, word, reference: mushaf);
+    if (r != null && mounted) await _useCorrection(it, t, r);
   }
 
   @override
@@ -352,7 +373,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
         final nw = o.split(' ');
         for (final (oi, ni) in alignSubstitutions(oldWords, nw.map(normWord).toList())) {
           if (oi != t.wordInLine) continue;
-          final core = nw[ni].replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '');
+          final core = nw[ni].replaceAll(RegExp(r'^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$', unicode: true), '');
           if (core.isNotEmpty && normWord(core) != normWord(t.text) && !alts.contains(core)) alts.add(core);
         }
       }
@@ -415,13 +436,14 @@ class _ReviewScreenState extends State<ReviewScreen> {
                   children: [
                     for (final c in all)
                       ListTile(
-                        title: Text('${c.wrong}  ←  ${c.right}', style: const TextStyle(fontSize: 18)),
+                        title: Text('${c.wrong}  ←  ${c.right}${c.diacritics ? '   (حركات)' : ''}',
+                            style: const TextStyle(fontSize: 18)),
                         subtitle: Text('صحيح: ${c.yes} مرة · خطأ: ${c.no} مرة'
                             '${c.yes >= LearningStore.autoApplyAfter && c.no == 0 ? ' · يُطبَّق تلقائياً' : ''}'),
                         trailing: IconButton(
                           icon: const Icon(Icons.delete_outline),
                           onPressed: () async {
-                            await L.forget(c.wrong, c.right);
+                            await L.forget(c.key, c.right);
                             setLocal(() {});
                           },
                         ),
@@ -504,9 +526,13 @@ class _ReviewScreenState extends State<ReviewScreen> {
     final (cs, ce) = t.core;
     final word = b.text.substring(cs, ce);
     final big = TextStyle(fontSize: 34, fontFamily: 'Amiri', fontWeight: FontWeight.bold, color: theme.colorScheme.primary);
+    final mushaf = _mushaf['${it.block}:${it.start}'];
+    final mushafDiffers =
+        mushaf != null && (plainWord(word) != plainWord(mushaf) || diacriticsConflict(word, mushaf));
 
     final suggestions = _wrongPanel
         ? [
+            if (mushaf != null && mushafDiffers) mushaf,
             ...?_alternatives,
             ...widget.checker.suggestions(t.text),
           ].where((w) => normWord(w) != normWord(t.text)).toSet().take(8).toList()
@@ -543,6 +569,20 @@ class _ReviewScreenState extends State<ReviewScreen> {
         Text('القراءة الجديدة:', style: theme.textTheme.labelLarge),
         const SizedBox(height: 6),
         Center(child: Text(word, style: big)),
+        if (mushaf != null)
+          Center(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                mushafDiffers ? 'في المصحف: $mushaf  ⚠️ يختلف' : 'في المصحف: $mushaf ✓',
+                style: TextStyle(
+                  fontSize: 22,
+                  fontFamily: 'Amiri',
+                  color: mushafDiffers ? theme.colorScheme.error : theme.colorScheme.primary,
+                ),
+              ),
+            ),
+          ),
         const SizedBox(height: 6),
         Text.rich(
           TextSpan(style: theme.textTheme.bodyLarge!.copyWith(height: 1.8), children: [
@@ -621,6 +661,12 @@ class _ReviewScreenState extends State<ReviewScreen> {
               for (final s in suggestions)
                 ActionChip(label: Text(s, style: const TextStyle(fontSize: 20)), onPressed: () => _useCorrection(it, t, s)),
             ]),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () => _editTashkeel(it, t, word, mushaf),
+            icon: const Icon(Icons.edit_note),
+            label: const Text('الخطأ في الحركات: عدّلها'),
+          ),
           const SizedBox(height: 8),
           if (widget.source != null && t.line != null && _alternatives == null)
             OutlinedButton.icon(

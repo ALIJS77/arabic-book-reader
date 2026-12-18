@@ -335,6 +335,42 @@ void main() {
     });
   });
 
+  group('tashkeel (diacritics) count', () {
+    tearDown(() => LearningStore.current = null);
+
+    test('a word keeps its final tanween as part of the word', () {
+      final b = BookBlock(id: 'x', page: 1, type: BookBlockType.paragraph, text: 'هذا كتابٌ، مفيد');
+      final t = tokenize(b)[1];
+      expect(b.text.substring(t.core.$1, t.core.$2), 'كتابٌ');
+      expect(replaceWord(b, t, 'كتابًا').text, 'هذا كتابًا، مفيد');
+    });
+
+    test('a diacritics-only correction is learned for that exact spelling', () async {
+      final L = LearningStore.memory();
+      await L.learn('كَتَبَ', 'كُتُبٌ');
+      expect(L.correctionsFor('كَتَبَ').first.right, 'كُتُبٌ');
+      expect(L.correctionsFor('كَتَبَ').first.diacritics, true);
+      expect(L.correctionsFor('كتب'), isEmpty); // the bare word is not affected
+    });
+
+    test('verse tashkeel is checked against the Mushaf (only marks the book writes)', () {
+      expect(diacriticsConflict('الرَّحْمُنِ', 'الرَّحْمَٰنِ'), true); // wrong vowel
+      expect(diacriticsConflict('الرحمنِ', 'الرَّحْمَٰنِ'), false); // partial tashkeel, correct
+      expect(diacriticsConflict('الرحمن', 'الرَّحْمَٰنِ'), false); // no tashkeel at all
+      final q = QuranIndex.fromText(
+        '112\t1\tقُلْ هُوَ اللَّهُ أَحَدٌ\n112\t2\tاللَّهُ الصَّمَدُ\n',
+        '112\tالإخلاص\n',
+      );
+      final book = BookDocument(bookId: 'd', title: '', language: 'ar', totalPages: 1, blocks: [
+        BookBlock(id: 'p001_b001', page: 1, type: BookBlockType.paragraph, text: '﴿قُلْ هُوَ اللَّهُ أَحَدُ اللَّهُ الصَّمَدُ﴾'),
+      ]);
+      final v = findVerses(book, q);
+      expect(v.single.fixes.length, 1);
+      applyQuranFixes(book, v, const [], withTashkeel: false);
+      expect(book.blocks.single.text, '﴿قُلْ هُوَ اللَّهُ أَحَدٌ اللَّهُ الصَّمَدُ﴾');
+    });
+  });
+
   test('page image pattern', () {
     final b = BookDocument(
         bookId: 'b', title: 't', language: 'ar', totalPages: 1, blocks: [],

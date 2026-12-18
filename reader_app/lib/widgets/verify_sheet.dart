@@ -5,6 +5,7 @@ import '../services/learning_store.dart';
 import '../services/page_source.dart';
 import '../services/word_check.dart';
 import 'region_image.dart';
+import 'tashkeel_editor.dart';
 
 enum VerifyKind { updateBlock, replace, changeType, recheckPage, original, copy, bookmark }
 
@@ -128,7 +129,7 @@ class _VerifySheetState extends State<_VerifySheet> {
           final newWords = o.split(' ');
           for (final (oi, ni) in alignSubstitutions(oldWords, newWords.map(normWord).toList())) {
             if (oi != t.wordInLine) continue;
-            final core = newWords[ni].replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '');
+            final core = newWords[ni].replaceAll(RegExp(r'^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$', unicode: true), '');
             if (core.isNotEmpty && normWord(core) != normWord(_word) && !alts.contains(core)) alts.add(core);
           }
         }
@@ -386,6 +387,17 @@ class _VerifySheetState extends State<_VerifySheet> {
           ],
 
           // ---- Other actions
+          if (t != null) ...[
+            OutlinedButton.icon(
+              onPressed: () async {
+                final r = await showTashkeelEditor(context, _word);
+                if (r != null && mounted) _useWord(r);
+              },
+              icon: const Icon(Icons.edit_note),
+              label: const Text('تعديل الحركات'),
+            ),
+            const SizedBox(height: 8),
+          ],
           OutlinedButton.icon(
             onPressed: _manualEdit,
             icon: const Icon(Icons.edit_outlined),

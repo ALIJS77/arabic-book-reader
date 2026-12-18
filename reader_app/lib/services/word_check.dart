@@ -53,7 +53,7 @@ const checkingRulesText = '''
 
 // ----------------------------------------------------------------- normalising
 final _diac = RegExp('[ؐ-ًؚ-ٰٟۖ-ۭـ]');
-final _edgePunct = RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true);
+final _edgePunct = RegExp(r'^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$', unicode: true);
 final _arabicLetter = RegExp('[ء-يٱ-ۓ]');
 final _latinLetter = RegExp('[A-Za-z]');
 final _digit = RegExp('[0-9٠-٩۰-۹]');
@@ -247,8 +247,8 @@ class WordToken {
 
   /// Range of the word without surrounding punctuation.
   (int, int) get core {
-    final lead = RegExp(r'^[^\p{L}\p{N}]*', unicode: true).firstMatch(text)!.end;
-    final trail = RegExp(r'[^\p{L}\p{N}]*$', unicode: true).firstMatch(text)!.start;
+    final lead = RegExp(r'^[^\p{L}\p{N}\p{M}]*', unicode: true).firstMatch(text)!.end;
+    final trail = RegExp(r'[^\p{L}\p{N}\p{M}]*$', unicode: true).firstMatch(text)!.start;
     if (trail <= lead) return (start, end);
     return (start + lead, start + trail);
   }
@@ -291,8 +291,8 @@ BookBlock replaceWord(BookBlock b, WordToken t, String newCore) {
     final words = l.text.split(' ');
     if (t.wordInLine! < words.length) {
       final old = words[t.wordInLine!];
-      final lead = RegExp(r'^[^\p{L}\p{N}]*', unicode: true).firstMatch(old)!.group(0)!;
-      final trail = RegExp(r'[^\p{L}\p{N}]*$', unicode: true).firstMatch(old)!.group(0)!;
+      final lead = RegExp(r'^[^\p{L}\p{N}\p{M}]*', unicode: true).firstMatch(old)!.group(0)!;
+      final trail = RegExp(r'[^\p{L}\p{N}\p{M}]*$', unicode: true).firstMatch(old)!.group(0)!;
       words[t.wordInLine!] = '$lead$newCore$trail';
       final wc = l.wc == null ? null : [...l.wc!];
       if (wc != null && t.wordInLine! < wc.length) wc[t.wordInLine!] = 100;
@@ -430,7 +430,7 @@ class WordChecker {
     if (nameFix(word, conf) != null) return true; // rule 7
     final learned = LearningStore.current;
     if (learned != null) {
-      if (learned.correctionsFor(n).isNotEmpty) return true; // you taught it is a misreading
+      if (learned.correctionsFor(word).isNotEmpty) return true; // you taught it is a misreading
       if (learned.isTrusted(n) && conf >= 40) return false; // you said it is correct
     }
     final hasArabic = _arabicLetter.hasMatch(n);

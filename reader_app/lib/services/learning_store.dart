@@ -15,11 +15,23 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'word_check.dart';
 
 class LearnedCorrection {
-  final String wrong; // normalised
+  final String key; // storage key («d:» prefix = a diacritics correction)
   final String right; // as written by the reader
   final int yes, no;
-  const LearnedCorrection(this.wrong, this.right, this.yes, this.no);
+  const LearnedCorrection(this.key, this.right, this.yes, this.no);
+
+  /// The misread word as shown to the reader.
+  String get wrong => key.startsWith('d:') ? key.substring(2) : key;
+
+  /// True when only the tashkeel was corrected (same letters).
+  bool get diacritics => key.startsWith('d:');
 }
+
+final _edgeLs = RegExp(r'^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$', unicode: true);
+
+/// Key for diacritics corrections: the word exactly as written (tatweel removed).
+String _exactKey(String w) => 'd:${w.replaceAll(_edgeLs, '').replaceAll('\u0640', '')}';
+String _exact(String w) => w.replaceAll(_edgeLs, '').replaceAll('\u0640', '');
 
 class LearningStore {
   static const _key = 'learn.v1';
@@ -66,13 +78,17 @@ class LearningStore {
   /// Corrections learned for [word], best first (only those confirmed more
   /// often than rejected).
   List<LearnedCorrection> correctionsFor(String word) {
-    final n = normWord(word);
-    final m = _pairs[n];
-    if (m == null) return const [];
-    final out = [
-      for (final e in m.entries)
-        if (e.value[0] > e.value[1]) LearnedCorrection(n, e.key, e.value[0], e.value[1]),
-    ]..sort((a, b) => (b.yes - 2 * b.no).compareTo(a.yes - 2 * a.no));
+    final out = <LearnedCorrection>[];
+    // 1. diacritics corrections for this exact spelling, 2. letter corrections
+    for (final key in [_exactKey(word), normWord(word)]) {
+      final m = _pairs[key];
+      if (m == null) continue;
+      final list = [
+        for (final e in m.entries)
+          if (e.value[0] > e.value[1] && _exact(e.key) != _exact(word)) LearnedCorrection(key, e.key, e.value[0], e.value[1]),
+      ]..sort((a, b) => (b.yes - 2 * b.no).compareTo(a.yes - 2 * a.no));
+      out.addAll(list);
+    }
     return out;
   }
 
@@ -112,7 +128,15 @@ class LearningStore {
   /// The reader said «wrong» is a misreading of «right» (or confirmed it again).
   Future<void> learn(String wrong, String right) async {
     final w = normWord(wrong);
-    if (w.isEmpty || right.trim().isEmpty || w == normWord(right)) return;
+    if (w.isEmpty || right.trim().isEmpty) return;
+    if (w == normWord(right)) {
+      // Same letters: a diacritics (tashkeel) correction, kept per exact spelling.
+      if (_exact(wrong) == _exact(right)) return;
+      final m = _pairs[_exactKey(wrong)] ??= {};
+      (m[_exact(right)] ??= [0, 0])[0]++;
+      await _save();
+      return;
+    }
     final m = _pairs[w] ??= {};
     (m[right] ??= [0, 0])[0]++;
     // letter confusions (same length words only, where alignment is certain)
@@ -127,7 +151,8 @@ class LearningStore {
 
   /// The reader said the proposed correction «wrong» → «right» is not right here.
   Future<void> reject(String wrong, String right) async {
-    final m = _pairs[normWord(wrong)] ??= {};
+    final key = normWord(wrong) == normWord(right) ? _exactKey(wrong) : normWord(wrong);
+    final m = _pairs[key] ??= {};
     (m[right] ??= [0, 0])[1]++;
     await _save();
   }
@@ -140,9 +165,10 @@ class LearningStore {
     await _save();
   }
 
-  Future<void> forget(String wrong, String right) async {
-    _pairs[wrong]?.remove(right);
-    if (_pairs[wrong]?.isEmpty ?? false) _pairs.remove(wrong);
+  /// [key] is [LearnedCorrection.key].
+  Future<void> forget(String key, String right) async {
+    _pairs[key]?.remove(right);
+    if (_pairs[key]?.isEmpty ?? false) _pairs.remove(key);
     await _save();
   }
 

@@ -83,7 +83,7 @@ int? _bestLine(SourceLine sl, List<_FreshLine> lines) {
   return bestOv >= 0.5 ? best : null;
 }
 
-final _edge = RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true);
+final _edge = RegExp(r'^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$', unicode: true);
 final _arabic = RegExp('[ء-ي]');
 final _latin = RegExp('[A-Za-z]');
 

@@ -18,10 +18,42 @@ import '../models/book_models.dart';
 import 'word_check.dart';
 
 final _diacOnly = RegExp('[ؐ-ًؚ-ٰٟۖ-ۭـ]');
-final _edge = RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true);
+final _edge = RegExp(r'^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$', unicode: true);
 
 /// Letters only: punctuation and tashkeel removed, hamza forms KEPT.
 String plainWord(String w) => w.replaceAll(_edge, '').replaceAll(_diacOnly, '');
+
+final _harakah = RegExp('[\u064B-\u0652]');
+
+/// Letters with the tashkeel marks on each (superscript alef ignored).
+List<(String, Set<String>)> _clusters(String w) {
+  final out = <(String, Set<String>)>[];
+  for (final ch in w.replaceAll(_edge, '').replaceAll('\u0640', '').split('')) {
+    if (_harakah.hasMatch(ch)) {
+      if (out.isNotEmpty) out.last.$2.add(ch);
+    } else if (ch == '\u0670' || _diacOnly.hasMatch(ch)) {
+      continue;
+    } else {
+      out.add((ch, <String>{}));
+    }
+  }
+  return out;
+}
+
+/// True when the book's word has tashkeel that contradicts the Mushaf's.
+/// Only marks that ARE written in the book are checked, so partially
+/// vowelled text is not flagged for marks it simply leaves out.
+bool diacriticsConflict(String book, String quran) {
+  final a = _clusters(book), b = _clusters(quran);
+  if (a.length != b.length) return false; // a letters difference is handled separately
+  for (var i = 0; i < a.length; i++) {
+    if (a[i].$2.isEmpty) continue;
+    if (a[i].$2.length != b[i].$2.length || !a[i].$2.containsAll(b[i].$2)) return true;
+  }
+  return false;
+}
+
+bool hasTashkeel(String w) => _harakah.hasMatch(w);
 
 class QuranIndex {
   final List<int> sura, aya; // per verse
@@ -143,6 +175,9 @@ class VerseMatch {
   bool accepted = true;
 
   VerseMatch(this.blockIndex, this.label, this.tokens, this.quranPlain, this.quranDiac, this.fixes);
+
+  /// The fix for word [k]: with tashkeel when the book writes tashkeel.
+  String fixText(int k) => hasTashkeel(tokens[k].text) ? quranDiac[k] : quranPlain[k];
 }
 
 /// Finds Quran passages (at least [minWords] words) in every block.
@@ -179,7 +214,7 @@ List<VerseMatch> findVerses(BookDocument book, QuranIndex q, {int minWords = 4})
         final diac = [for (var k = 0; k < bestM; k++) q.wDiac[g + k]];
         final fixes = [
           for (var k = 0; k < bestM; k++)
-            if (plainWord(tokens[k].text) != plain[k]) k,
+            if (plainWord(tokens[k].text) != plain[k] || diacriticsConflict(tokens[k].text, diac[k])) k,
         ];
         out.add(VerseMatch(bi, q.label(q.wVerse[g], q.wVerse[g + bestM - 1]), tokens, plain, diac, fixes));
         i += bestM;
@@ -234,7 +269,7 @@ int applyQuranFixes(BookDocument book, List<VerseMatch> verses, List<NameFix> na
       if (withTashkeel) {
         (perBlock[v.blockIndex] ??= []).add((v.tokens[k], v.quranDiac[k]));
       } else if (differs) {
-        (perBlock[v.blockIndex] ??= []).add((v.tokens[k], v.quranPlain[k]));
+        (perBlock[v.blockIndex] ??= []).add((v.tokens[k], v.fixText(k)));
       }
     }
   }
