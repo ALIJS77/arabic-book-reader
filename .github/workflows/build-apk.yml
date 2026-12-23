@@ -39,6 +39,8 @@ jobs:
         run: |
           flutter --version
           flutter create . --platforms=android --org com.mybooks --project-name book_reader
+          # flutter create adds a sample test for a counter app that is not ours
+          rm -f test/widget_test.dart
           # Arabic app name on the home screen
           sed -i 's/android:label="[^"]*"/android:label="قارئ الكتب"/' android/app/src/main/AndroidManifest.xml
           # Work around an Android lint crash inside plugin modules (lintVital is

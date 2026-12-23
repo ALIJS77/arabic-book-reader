@@ -1,6 +1,4 @@
 // The cut-outs of a scanned line must come out right to left, in reading order.
-import 'dart:ui' as ui;
-
 import 'package:book_reader/core/scan.dart';
 import 'package:book_reader/core/settings.dart';
 import 'package:book_reader/widgets/scan_view.dart';
