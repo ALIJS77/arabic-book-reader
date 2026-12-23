@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - "reader_app/**"
+      - "core/**"
       - "ci/**"
       - ".github/workflows/build-apk.yml"
   workflow_dispatch:
@@ -52,6 +53,24 @@ jobs:
           grep -q 'android:scheme="https"' android/app/src/main/AndroidManifest.xml || \
             sed -i 's#</manifest>#    <queries>\n        <intent>\n            <action android:name="android.intent.action.VIEW"/>\n            <data android:scheme="https"/>\n        </intent>\n    </queries>\n</manifest>#' android/app/src/main/AndroidManifest.xml
           grep -n "INTERNET\|android:label\|scheme" android/app/src/main/AndroidManifest.xml
+
+      - name: Rust toolchain for Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Engine tests (exact text: verified pages, whole book, synthetic PDFs, word cutting)
+        working-directory: core
+        run: cargo test --release
+
+      - name: Build the engine for Android (libpdfar.so)
+        working-directory: core
+        run: |
+          cargo install cargo-ndk --locked
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 24 \
+            -o ../reader_app/android/app/src/main/jniLibs build --release --lib
+          ls -la ../reader_app/android/app/src/main/jniLibs/*
 
       - name: Download Tesseract language files (Arabic + English)
         run: |

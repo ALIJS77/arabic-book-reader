@@ -1,10 +1,10 @@
 name: book_reader
-description: Reflowable Arabic/English reader for OCR'd scanned books, with page checkpoints.
+description: Exact Arabic PDF reader - text kept letter for letter; scanned pages reflowed as word cut-outs; optional OCR.
 publish_to: "none"
 version: 1.0.0+1
 
 environment:
-  sdk: ">=3.6.0 <4.0.0"
+  sdk: ">=3.7.0 <4.0.0"
 
 dependencies:
   flutter:
@@ -15,7 +15,9 @@ dependencies:
   file_selector: ^1.0.3
   path_provider: ^2.1.4
   url_launcher: ^6.3.0
-  pdfrx: ^3.7.0
+  pdfrx: ^2.4.7
+  ffi: ^2.2.0
+  scrollable_positioned_list: ^0.3.8
   # On-device OCR (Tesseract) — pinned to a reviewed commit.
   tesseract_ocr:
     git:
@@ -30,9 +32,6 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - assets/books/
-    - assets/pages/
-    - assets/dict/
     - assets/tessdata_config.json
     - assets/tessdata/
   fonts:

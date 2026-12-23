@@ -1,0 +1,345 @@
+// Scanned pages (and any page whose text could not be proven exact):
+// the page is rendered, the Rust core cuts it into lines and words, and the
+// reader lays the word cut-outs out again at any size. Optional OCR (Tesseract)
+// reads the same page; every OCR word is tied to the cut-out it came from so
+// the two can always be compared. OCR is never shown as verified text.
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:ui' as ui;
+
+import 'package:flutter/services.dart';
+import 'package:tesseract_ocr/ocr_engine_config.dart';
+import 'package:tesseract_ocr/tesseract_ocr.dart';
+
+import '../widgets/page_image.dart';
+import 'pdfar.dart';
+
+/// Width the page is rendered at for cutting and OCR (≈ 200-300 dpi for books).
+const double scanRenderWidth = 1700;
+const int _pad = 2; // must match scan.rs
+
+class ScanWord {
+  final int x0, x1; // strip coordinates
+  const ScanWord(this.x0, this.x1);
+}
+
+class ScanLine {
+  final int sy, sh, baseline;
+  final List<ScanWord> words; // reading order (right to left)
+  final List<int> pageBox; // x0 y0 x1 y1 on the rendered page
+  ScanLine.fromJson(Map<String, dynamic> j)
+      : sy = j['sy'] as int,
+        sh = j['sh'] as int,
+        baseline = j['baseline'] as int,
+        words = [for (final w in j['words'] as List) ScanWord((w as Map)['x0'] as int, w['x1'] as int)],
+        pageBox = [for (final v in j['page_box'] as List) v as int];
+
+  /// page x of a strip x on this line
+  int pageX(int stripX) => stripX + pageBox[0] - _pad;
+}
+
+sealed class ScanBlock {}
+
+class ScanParagraph extends ScanBlock {
+  final List<ScanLine> lines;
+  final bool centered;
+  ScanParagraph(this.lines, this.centered);
+}
+
+class ScanFigure extends ScanBlock {
+  final int sy, sh, sw;
+  final List<int> pageBox;
+  ScanFigure(this.sy, this.sh, this.sw, this.pageBox);
+}
+
+class ScanLayout {
+  final int pageW, pageH, stripW, stripH;
+  final double unit;
+  final bool complex;
+  final List<ScanBlock> blocks;
+
+  ScanLayout.fromJson(Map<String, dynamic> j)
+      : pageW = j['page_w'] as int,
+        pageH = j['page_h'] as int,
+        stripW = j['strip_w'] as int,
+        stripH = j['strip_h'] as int,
+        unit = (j['unit'] as num).toDouble(),
+        complex = j['complex'] as bool? ?? false,
+        blocks = [
+          for (final b in j['blocks'] as List)
+            if ((b as Map)['kind'] == 'paragraph')
+              ScanParagraph([for (final l in b['lines'] as List) ScanLine.fromJson(l as Map<String, dynamic>)],
+                  b['centered'] as bool)
+            else
+              ScanFigure(b['sy'] as int, b['sh'] as int, b['sw'] as int, [for (final v in b['page_box'] as List) v as int])
+        ];
+
+  bool get isEmpty => blocks.isEmpty;
+}
+
+class OcrWord {
+  final String text;
+  final int conf; // 0-100, Tesseract's own estimate
+  final int x0, y0, x1, y1;
+  const OcrWord(this.text, this.conf, this.x0, this.y0, this.x1, this.y1);
+  Map<String, dynamic> toJson() => {'t': text, 'c': conf, 'b': [x0, y0, x1, y1]};
+  factory OcrWord.fromJson(Map<String, dynamic> j) {
+    final b = (j['b'] as List).cast<int>();
+    return OcrWord(j['t'] as String, j['c'] as int, b[0], b[1], b[2], b[3]);
+  }
+}
+
+/// OCR words tied to the cut-outs: reading[(block, line, word)] = OCR words.
+class OcrReading {
+  final Map<(int, int, int), List<OcrWord>> byClip;
+  final List<OcrWord> unplaced; // OCR words that fall on no text line (figures)
+  OcrReading(this.byClip, this.unplaced);
+
+  String? textOf(int b, int l, int w) {
+    final ws = byClip[(b, l, w)];
+    if (ws == null || ws.isEmpty) return null;
+    return ws.map((e) => e.text).join(' ');
+  }
+
+  int? confOf(int b, int l, int w) {
+    final ws = byClip[(b, l, w)];
+    if (ws == null || ws.isEmpty) return null;
+    return ws.map((e) => e.conf).reduce((a, c) => a < c ? a : c);
+  }
+
+  static OcrReading tie(ScanLayout lay, List<OcrWord> words) {
+    final map = <(int, int, int), List<OcrWord>>{};
+    final unplaced = <OcrWord>[];
+    for (final o in words) {
+      final cy = (o.y0 + o.y1) / 2;
+      (int, int)? bestLine;
+      var bestOv = 0.0;
+      for (var bi = 0; bi < lay.blocks.length; bi++) {
+        final b = lay.blocks[bi];
+        if (b is! ScanParagraph) continue;
+        for (var li = 0; li < b.lines.length; li++) {
+          final pb = b.lines[li].pageBox;
+          final ov = (o.y1 < pb[3] ? o.y1 : pb[3]) - (o.y0 > pb[1] ? o.y0 : pb[1]);
+          final hx = (o.x1 < pb[2] ? o.x1 : pb[2]) - (o.x0 > pb[0] ? o.x0 : pb[0]);
+          if (ov <= 0 || hx <= 0) continue;
+          final score = ov.toDouble() + ((cy >= pb[1] && cy <= pb[3]) ? 1000 : 0);
+          if (score > bestOv) {
+            bestOv = score;
+            bestLine = (bi, li);
+          }
+        }
+      }
+      if (bestLine == null) {
+        unplaced.add(o);
+        continue;
+      }
+      final line = (lay.blocks[bestLine.$1] as ScanParagraph).lines[bestLine.$2];
+      var bestW = -1;
+      var bestX = 0;
+      for (var wi = 0; wi < line.words.length; wi++) {
+        final w = line.words[wi];
+        final a = line.pageX(w.x0), z = line.pageX(w.x1);
+        final ov = (o.x1 < z ? o.x1 : z) - (o.x0 > a ? o.x0 : a);
+        if (ov > bestX) {
+          bestX = ov;
+          bestW = wi;
+        }
+      }
+      if (bestW < 0) {
+        unplaced.add(o);
+        continue;
+      }
+      (map[(bestLine.$1, bestLine.$2, bestW)] ??= []).add(o);
+    }
+    // inside one cut-out, OCR words go right to left
+    for (final l in map.values) {
+      l.sort((a, b) => b.x1.compareTo(a.x1));
+    }
+    return OcrReading(map, unplaced);
+  }
+}
+
+class ScanPage {
+  final ScanLayout layout;
+  final ui.Image strip;
+  final String stripPath;
+  ScanPage(this.layout, this.strip, this.stripPath);
+}
+
+/// Per-book cache of cut pages and OCR, with one job at a time.
+class ScanStore {
+  final String bookDir; // <library>/<id>.scan<version>
+  final String pdfPath;
+  ScanStore(this.bookDir, this.pdfPath);
+
+  static final Map<String, ScanStore> _stores = {};
+  static ScanStore of(String libraryDir, String id, String pdfPath) {
+    final v = Pdfar.load().scanVersion;
+    final dir = '$libraryDir/$id.scan$v';
+    return _stores.putIfAbsent(dir, () => ScanStore(dir, pdfPath));
+  }
+
+  final Map<int, Future<ScanPage>> _pages = {};
+  final Map<int, Future<OcrReading>> _ocr = {};
+  Future<void> _queue = Future.value();
+
+  Future<T> _serial<T>(Future<T> Function() job) {
+    final c = Completer<T>();
+    _queue = _queue.then((_) async {
+      try {
+        c.complete(await job());
+      } catch (e, st) {
+        c.completeError(e, st);
+      }
+    });
+    return c.future;
+  }
+
+  String _json(int page) => '$bookDir/p$page.json';
+  String _png(int page) => '$bookDir/p$page.png';
+  String _ocrFile(int page) => '$bookDir/p$page.ocr.json';
+
+  bool hasOcr(int page) => File(_ocrFile(page)).existsSync();
+
+  /// Cut-outs of a page (1-based), from cache or computed now.
+  Future<ScanPage> page(int pageNumber) {
+    final f = _pages[pageNumber];
+    if (f != null) return f;
+    final fut = _loadOrCut(pageNumber);
+    _pages[pageNumber] = fut;
+    fut.then((_) {}, onError: (_) => _pages.remove(pageNumber)); // allow retry
+    return fut;
+  }
+
+  Future<ScanPage> _loadOrCut(int pageNumber) async {
+    final jf = File(_json(pageNumber));
+    final pf = File(_png(pageNumber));
+    if (!(await jf.exists() && await pf.exists())) {
+      await _serial(() => _cut(pageNumber));
+    }
+    final lay = ScanLayout.fromJson(jsonDecode(await jf.readAsString()) as Map<String, dynamic>);
+    final codec = await ui.instantiateImageCodec(await pf.readAsBytes());
+    final frame = await codec.getNextFrame();
+    return ScanPage(lay, frame.image, pf.path);
+  }
+
+  Future<(List<int>, int, int)> _render(int pageNumber) async {
+    final doc = await PdfDocs.open(pdfPath);
+    final page = doc.pages[pageNumber - 1];
+    final scale = scanRenderWidth / page.width;
+    final w = (page.width * scale).roundToDouble(), h = (page.height * scale).roundToDouble();
+    final img = await page.render(fullWidth: w, fullHeight: h, backgroundColor: 0xFFFFFFFF);
+    if (img == null) throw StateError('تعذّر رسم الصفحة');
+    try {
+      return (img.pixels.toList(growable: false), img.width, img.height);
+    } finally {
+      img.dispose();
+    }
+  }
+
+  Future<void> _cut(int pageNumber) async {
+    await Directory(bookDir).create(recursive: true);
+    final (px, w, h) = await _render(pageNumber);
+    final tmpPng = '${_png(pageNumber)}.tmp';
+    final json = await Isolate.run(() => Pdfar.load().segment(px, w, h, w * 4, 4, tmpPng));
+    final j = jsonDecode(json) as Map<String, dynamic>;
+    if (j['error'] != null) throw StateError('${j['error']}');
+    await File(tmpPng).rename(_png(pageNumber));
+    final tmpJson = File('${_json(pageNumber)}.tmp');
+    await tmpJson.writeAsString(json);
+    await tmpJson.rename(_json(pageNumber));
+  }
+
+  /// OCR of a page, tied to its cut-outs.
+  Future<OcrReading> ocr(int pageNumber) {
+    final f = _ocr[pageNumber];
+    if (f != null) return f;
+    final fut = () async {
+      final sp = await page(pageNumber);
+      final of = File(_ocrFile(pageNumber));
+      if (!await of.exists()) await _serial(() => _runOcr(pageNumber));
+      final words = [
+        for (final w in jsonDecode(await of.readAsString()) as List) OcrWord.fromJson(w as Map<String, dynamic>)
+      ];
+      return OcrReading.tie(sp.layout, words);
+    }();
+    _ocr[pageNumber] = fut;
+    fut.then((_) {}, onError: (_) => _ocr.remove(pageNumber));
+    return fut;
+  }
+
+  Future<void> _runOcr(int pageNumber) async {
+    await Directory(bookDir).create(recursive: true);
+    final (px, w, h) = await _render(pageNumber);
+    // BGRA -> PNG through the engine's own encoder
+    final buffer = await ui.ImmutableBuffer.fromUint8List(_bgraToRgba(px));
+    final desc = ui.ImageDescriptor.raw(buffer, width: w, height: h, pixelFormat: ui.PixelFormat.rgba8888);
+    final codec = await desc.instantiateCodec();
+    final frame = await codec.getNextFrame();
+    final png = await frame.image.toByteData(format: ui.ImageByteFormat.png);
+    frame.image.dispose();
+    final tmp = File('$bookDir/ocr-input.png');
+    await tmp.writeAsBytes(png!.buffer.asUint8List(), flush: true);
+    try {
+      final hocr = await TesseractOcr.extractHocr(
+        tmp.path,
+        config: const OCRConfig(
+          language: 'ara',
+          engine: OCREngine.tesseract,
+          options: {'tessedit_pageseg_mode': '3', 'preserve_interword_spaces': '1'},
+        ),
+      );
+      final words = parseHocrWords(hocr);
+      final out = File('${_ocrFile(pageNumber)}.tmp');
+      await out.writeAsString(jsonEncode([for (final w in words) w.toJson()]));
+      await out.rename(_ocrFile(pageNumber));
+    } on PlatformException catch (e) {
+      throw StateError('OCR: ${e.message}');
+    } finally {
+      if (await tmp.exists()) await tmp.delete();
+    }
+  }
+}
+
+Uint8List _bgraToRgba(List<int> bgra) {
+  final out = Uint8List(bgra.length);
+  for (var i = 0; i + 3 < bgra.length; i += 4) {
+    out[i] = bgra[i + 2];
+    out[i + 1] = bgra[i + 1];
+    out[i + 2] = bgra[i];
+    out[i + 3] = 255;
+  }
+  return out;
+}
+
+final _wordRe = RegExp(r'''<span\s+class=['"]ocrx_word['"][^>]*?title=['"]([^'"]*)['"][^>]*>(.*?)</span>''', dotAll: true);
+final _bboxRe = RegExp(r'bbox\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)');
+final _wconfRe = RegExp(r'x_wconf\s+(\d+)');
+final _tagRe = RegExp(r'<[^>]+>');
+
+String _unescape(String s) => s
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
+
+/// Words of a Tesseract hOCR document with their boxes and confidence.
+List<OcrWord> parseHocrWords(String hocr) {
+  final out = <OcrWord>[];
+  for (final m in _wordRe.allMatches(hocr)) {
+    final t = _unescape((m.group(2) ?? '').replaceAll(_tagRe, '')).trim();
+    if (t.isEmpty) continue;
+    final title = m.group(1) ?? '';
+    final b = _bboxRe.firstMatch(title);
+    if (b == null) continue;
+    final c = _wconfRe.firstMatch(title);
+    out.add(OcrWord(t, c == null ? 0 : int.parse(c.group(1)!), int.parse(b.group(1)!), int.parse(b.group(2)!),
+        int.parse(b.group(3)!), int.parse(b.group(4)!)));
+  }
+  return out;
+}

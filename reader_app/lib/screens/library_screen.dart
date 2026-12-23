@@ -1,37 +1,160 @@
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../models/book_models.dart';
-import '../services/book_library.dart';
-import '../services/learning_store.dart';
-import '../services/word_check.dart';
-import 'convert_screen.dart';
-import '../services/reader_storage_service.dart';
+import '../core/library.dart';
 import '../services/update_service.dart';
 import 'reader_screen.dart';
 
-class LibraryScreen extends StatefulWidget {
-  final BookLibrary library;
-  final ReaderStorageService storage;
+const _ar = TextStyle(fontFamily: 'Amiri');
 
-  const LibraryScreen({super.key, required this.library, required this.storage});
+class LibraryScreen extends StatefulWidget {
+  const LibraryScreen({super.key});
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
 }
 
 class _LibraryScreenState extends State<LibraryScreen> {
-  late Future<List<BookEntry>> _books = widget.library.listBooks();
-  bool _busy = false;
-  bool _checking = false;
+  Library? _library;
+  List<Book> _books = const [];
+  final _progress = ValueNotifier<Progress?>(null);
 
   @override
   void initState() {
     super.initState();
-    // Quietly look for a newer version each time the app opens.
+    _refresh();
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkForUpdate(silent: true));
   }
+
+  Future<void> _refresh() async {
+    _library ??= await Library.open();
+    final b = await _library!.books();
+    if (mounted) setState(() => _books = b);
+  }
+
+  Future<void> _add() async {
+    final file = await openFile(acceptedTypeGroups: const [
+      XTypeGroup(label: 'PDF', extensions: ['pdf'], mimeTypes: ['application/pdf'], uniformTypeIdentifiers: ['com.adobe.pdf']),
+    ]);
+    if (file == null || !mounted) return;
+    final title = file.name.replaceAll(RegExp(r'\.pdf$', caseSensitive: false), '').replaceAll(RegExp(r'[-_]+'), ' ').trim();
+    _progress.value = null;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: ValueListenableBuilder<Progress?>(
+            valueListenable: _progress,
+            builder: (_, p, _) => Column(mainAxisSize: MainAxisSize.min, children: [
+              LinearProgressIndicator(value: p == null || p.total == 0 ? null : p.done / p.total),
+              const SizedBox(height: 16),
+              Text(p == null ? 'جارٍ نسخ الملف…' : 'قراءة الصفحات ${p.done} / ${p.total}', style: _ar),
+            ]),
+          ),
+        ),
+      ),
+    );
+    try {
+      final book = await _library!.add(file.path, title.isEmpty ? 'كتاب' : title, (p) => _progress.value = p);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      await _refresh();
+      if (!mounted) return;
+      _open(book);
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      showDialog(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('تعذّر إضافة الكتاب', style: _ar),
+          content: Text('$e', style: _ar),
+          actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('حسناً', style: _ar))],
+        ),
+      );
+    }
+  }
+
+  void _open(Book b) =>
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => ReaderScreen(book: b))).then((_) => _refresh());
+
+  Future<void> _delete(Book b) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('حذف الكتاب؟', style: _ar),
+        content: Text('سيُحذف «${b.title}» من التطبيق (الملف الأصلي في جهازك لا يتأثر).', style: _ar),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('إلغاء', style: _ar)),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('حذف', style: _ar)),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await _library!.remove(b);
+      await _refresh();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('مكتبتي', style: _ar),
+        actions: [
+          IconButton(
+            tooltip: 'البحث عن تحديث',
+            icon: _checking
+                ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.system_update),
+            onPressed: _checking ? null : () => _checkForUpdate(),
+          ),
+          IconButton(tooltip: 'عن التطبيق', icon: const Icon(Icons.info_outline), onPressed: _about),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _add,
+        icon: const Icon(Icons.add),
+        label: const Text('إضافة كتاب PDF', style: _ar),
+      ),
+      body: _books.isEmpty
+          ? const Center(
+              child: Padding(
+                padding: EdgeInsets.all(32),
+                child: Text(
+                  'لا توجد كتب بعد.\nاضغط «إضافة كتاب PDF» واختر ملفاً من جوالك.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontFamily: 'Amiri', fontSize: 18),
+                ),
+              ),
+            )
+          : ListView.separated(
+              padding: const EdgeInsets.only(bottom: 96),
+              itemCount: _books.length,
+              separatorBuilder: (_, _) => const Divider(height: 1),
+              itemBuilder: (context, i) {
+                final b = _books[i];
+                return ListTile(
+                  leading: const Icon(Icons.menu_book, size: 32),
+                  title: Text(b.title, style: _ar.copyWith(fontSize: 18)),
+                  subtitle: Text(
+                    '${b.pageCount} صفحة • نص مطابق: ${b.exactPages}${b.imagePages > 0 ? ' • صورة الأصل: ${b.imagePages}' : ''}',
+                    style: _ar,
+                  ),
+                  onTap: () => _open(b),
+                  onLongPress: () => _delete(b),
+                  trailing: IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'حذف', onPressed: () => _delete(b)),
+                );
+              },
+            ),
+    );
+  }
+
+  bool _checking = false;
 
   Future<void> _checkForUpdate({bool silent = false}) async {
     if (_checking) return;
@@ -41,211 +164,60 @@ class _LibraryScreenState extends State<LibraryScreen> {
     setState(() => _checking = false);
     final u = result.update;
     if (u == null) {
-      if (!silent) _snack(result.error ?? 'عندك آخر نسخة ($appBuild) ✓');
+      if (!silent) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(result.error ?? 'عندك آخر نسخة ($appBuild) ✓', style: _ar)));
+      }
       return;
     }
     final go = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('يوجد تحديث جديد'),
+        title: const Text('يوجد تحديث جديد', style: _ar),
         content: SingleChildScrollView(
           child: Text(
             'نسختك: $appBuild\nالنسخة الجديدة: ${u.build}'
             '${u.notes.trim().isEmpty ? '' : '\n\n${u.notes.trim()}'}'
-            '\n\nبعد التحميل افتح الملف واضغط «تثبيت». كتبك وعلاماتك تبقى كما هي.',
+            '\n\nبعد التحميل افتح الملف واضغط «تثبيت». كتبك تبقى كما هي.',
+            style: _ar,
           ),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لاحقاً')),
-          FilledButton.icon(
-            onPressed: () => Navigator.pop(ctx, true),
-            icon: const Icon(Icons.system_update),
-            label: const Text('تحديث'),
-          ),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لاحقاً', style: _ar)),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تحديث', style: _ar)),
         ],
       ),
     );
-    if (go == true) {
-      var ok = false;
-      try {
-        ok = await launchUrl(Uri.parse(u.apkUrl), mode: LaunchMode.externalApplication);
-      } catch (_) {}
-      if (!ok) {
-        // Fallback: copy the link so it can be pasted into the browser.
-        await Clipboard.setData(ClipboardData(text: u.apkUrl));
-        if (!mounted) return;
-        await showDialog<void>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('افتح الرابط في المتصفح'),
-            content: SelectableText('تم نسخ رابط التحديث. الصقه في المتصفح لتحميله:\n\n${u.apkUrl}'),
-            actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('حسناً'))],
-          ),
-        );
-      }
-    }
-  }
-
-  void _refresh() => setState(() => _books = widget.library.listBooks());
-
-  void _snack(String m) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
-
-  Future<void> _open(BookEntry e) async {
-    setState(() => _busy = true);
+    if (go != true) return;
+    var ok = false;
     try {
-      final book = await widget.library.load(e);
+      ok = await launchUrl(Uri.parse(u.apkUrl), mode: LaunchMode.externalApplication);
+    } catch (_) {}
+    if (!ok) {
+      await Clipboard.setData(ClipboardData(text: u.apkUrl));
       if (!mounted) return;
-      await Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => ReaderScreen(
-            book: book,
-            storage: widget.storage,
-            onSave: (b) async {
-              await widget.library.saveConverted(b);
-            },
-          ),
-        ),
-      );
-      if (mounted) setState(() {}); // refresh "last page" labels
-    } catch (err) {
-      _snack('تعذر فتح الكتاب: $err');
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('ما انفتح المتصفح؛ نسخت رابط التحديث، الصقه في المتصفح.', style: _ar)));
     }
   }
 
-  Future<void> _import() async {
-    setState(() => _busy = true);
-    try {
-      final f = await widget.library.pickFile();
-      if (f == null) return;
-      if (await widget.library.isPdf(f)) {
-        final pdf = await widget.library.preparePdf(f);
-        if (!mounted) return;
-        setState(() => _busy = false);
-        final book = await Navigator.of(context).push<BookDocument>(
-          MaterialPageRoute(
-            builder: (_) => ConvertScreen(pdfPath: pdf.path, bookId: pdf.bookId, suggestedTitle: pdf.title),
-          ),
-        );
-        if (book == null) return;
-        // Corrections you confirmed before are applied to the new book.
-        final fixed = applyLearned(book, await LearningStore.load());
-        final entry = await widget.library.saveConverted(book);
-        _snack('تم تحويل: ${entry.title}${fixed > 0 ? ' · طبّقت $fixed تصحيحاً تعلّمته منك' : ''}');
-        _refresh();
-        await _open(entry);
-      } else {
-        final e = await widget.library.importJson(f);
-        _snack('تمت إضافة: ${e.title}');
-        _refresh();
-      }
-    } on FormatException catch (err) {
-      _snack(err.message);
-    } catch (err) {
-      _snack('تعذر الإضافة: $err');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _confirmRemove(BookEntry e) async {
-    final ok = await showDialog<bool>(
+  void _about() {
+    showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('حذف الكتاب من المكتبة؟'),
-        content: Text('سيُحذف «${e.title}» من التطبيق فقط، ولا يتأثر الملف الأصلي في جوالك.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف')),
-        ],
-      ),
-    );
-    if (ok == true) {
-      await widget.library.removeImported(e);
-      _refresh();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        // Version badge in the corner (e.g. "v5")
-        leadingWidth: 64,
-        leading: Center(
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Text(
-              'v$appBuild',
-              textDirection: TextDirection.ltr,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-                color: Theme.of(context).colorScheme.primary,
-              ),
-            ),
+      builder: (context) => AlertDialog(
+        title: const Text('عن التطبيق', style: _ar),
+        content: const SingleChildScrollView(
+          child: Text(
+            'يعرض التطبيق نص الكتاب كما هو مرسوم في ملف PDF نفسه، حرفاً بحرف وحركة بحركة، بلا تصحيح ولا تخمين.\n\n'
+            '• علامة خضراء: الصفحة مطابقة للأصل.\n'
+            '• علامة برتقالية: لم يمكن إثبات المطابقة 100%، فتُعرض صورة الصفحة الأصلية بدل النص.\n\n'
+            'الآيات تُعرض كما كُتبت في الكتاب، ويمكنك الضغط عليها لمقارنتها بنص المصحف (تنزيل).\n\n'
+            'الملفات الممسوحة ضوئياً (صور بلا نص) تُعرض كصور.\n\n'
+            'خط أميري: رخصة OFL. نص المصحف: Tanzil Project – CC BY 3.0.',
+            style: _ar,
           ),
         ),
-        title: const Text('مكتبتي'),
-        actions: [
-          IconButton(
-            tooltip: 'التحقق من التحديثات',
-            onPressed: _checking ? null : () => _checkForUpdate(),
-            icon: _checking
-                ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.system_update_alt),
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _busy ? null : _import,
-        icon: const Icon(Icons.file_open_outlined),
-        label: const Text('إضافة كتاب (PDF)'),
-      ),
-      body: Stack(
-        children: [
-          FutureBuilder<List<BookEntry>>(
-            future: _books,
-            builder: (ctx, snap) {
-              if (!snap.hasData) return const Center(child: CircularProgressIndicator());
-              final books = snap.data!;
-              return ListView.separated(
-                padding: const EdgeInsets.only(bottom: 96, top: 8),
-                itemCount: books.length + 1,
-                separatorBuilder: (_, __) => const Divider(height: 1, indent: 72),
-                itemBuilder: (ctx, i) {
-                  if (i == books.length) {
-                    return Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Text('نسخة التطبيق: $appBuild',
-                          textAlign: TextAlign.center, style: Theme.of(ctx).textTheme.bodySmall),
-                    );
-                  }
-                  final e = books[i];
-                  final last = widget.storage.loadLastPosition(e.bookId);
-                  final source = switch (e.source) {
-                    BookSource.imported => 'مضاف من الجوال',
-                    BookSource.asset => 'مدمج في التطبيق',
-                    BookSource.sample => 'كتاب تجريبي',
-                  };
-                  return ListTile(
-                    leading: const CircleAvatar(child: Icon(Icons.menu_book_outlined)),
-                    title: Text(e.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-                    subtitle: Text(last == null ? source : '$source · وصلت إلى صفحة ${last.page}'),
-                    onTap: _busy ? null : () => _open(e),
-                    onLongPress: e.source == BookSource.imported ? () => _confirmRemove(e) : null,
-                  );
-                },
-              );
-            },
-          ),
-          if (_busy) const LinearProgressIndicator(),
-        ],
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('حسناً', style: _ar))],
       ),
     );
   }

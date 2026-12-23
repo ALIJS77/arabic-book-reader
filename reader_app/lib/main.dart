@@ -1,29 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:pdfrx/pdfrx.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
-import 'models/book_models.dart';
 import 'screens/library_screen.dart';
-import 'services/book_library.dart';
-import 'services/learning_store.dart';
-import 'services/reader_storage_service.dart';
-import 'theme/reader_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await pdfrxFlutterInitialize(); // PDF engine, used to convert PDFs on the phone
-  final prefs = await SharedPreferences.getInstance();
-  final storage = await ReaderStorageService.create();
-  await LearningStore.load(); // what you taught the word helper
-  runApp(BookReaderApp(storage: storage, library: BookLibrary(prefs)));
+  await pdfrxFlutterInitialize(); // PDFium, used only to show original page images
+  runApp(const App());
 }
 
-class BookReaderApp extends StatelessWidget {
-  final ReaderStorageService storage;
-  final BookLibrary library;
-
-  const BookReaderApp({super.key, required this.storage, required this.library});
+class App extends StatelessWidget {
+  const App({super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -37,8 +25,10 @@ class BookReaderApp extends StatelessWidget {
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      theme: ReaderPalette.of(ReaderThemeMode.sepia).toThemeData(),
-      home: LibraryScreen(library: library, storage: storage),
+      theme: ThemeData(colorSchemeSeed: const Color(0xFF0B5D3B), useMaterial3: true, fontFamily: 'Amiri'),
+      darkTheme: ThemeData(
+          colorSchemeSeed: const Color(0xFF0B5D3B), brightness: Brightness.dark, useMaterial3: true, fontFamily: 'Amiri'),
+      home: const LibraryScreen(),
     );
   }
 }
