@@ -59,7 +59,7 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
-      - name: Engine tests (exact text: verified pages, whole book, synthetic PDFs, word cutting)
+      - name: "Engine tests (exact text: verified pages, whole book, synthetic PDFs, word cutting)"
         working-directory: core
         run: cargo test --release
 
