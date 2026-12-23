@@ -110,10 +110,36 @@ class OcrReading {
     return ws.map((e) => e.conf).reduce((a, c) => a < c ? a : c);
   }
 
+  /// Tesseract sometimes gives a doubtful word a box far wider than the word
+  /// (over its neighbours). Such a box is cut down to its largest part that no
+  /// other word on the same line covers.
+  static OcrWord _narrowed(OcrWord o, List<OcrWord> words) {
+    final h = o.y1 - o.y0;
+    if (h <= 0 || o.x1 - o.x0 <= 2.5 * h) return o;
+    final covered = <(int, int)>[];
+    for (final w in words) {
+      if (identical(w, o)) continue;
+      final ov = (w.y1 < o.y1 ? w.y1 : o.y1) - (w.y0 > o.y0 ? w.y0 : o.y0);
+      if (ov < 0.5 * h) continue;
+      if (w.x1 > o.x0 && w.x0 < o.x1) covered.add((w.x0, w.x1));
+    }
+    covered.sort((a, b) => a.$1.compareTo(b.$1));
+    var best = (0, 0);
+    var x = o.x0;
+    for (final c in [...covered, (o.x1, o.x1)]) {
+      final end = c.$1 < o.x1 ? c.$1 : o.x1;
+      if (end - x > best.$2 - best.$1) best = (x, end);
+      if (c.$2 > x) x = c.$2;
+    }
+    if (best.$2 - best.$1 < 0.3 * h) return o;
+    return OcrWord(o.text, o.conf, best.$1, o.y0, best.$2, o.y1);
+  }
+
   static OcrReading tie(ScanLayout lay, List<OcrWord> words) {
     final map = <(int, int, int), List<OcrWord>>{};
     final unplaced = <OcrWord>[];
-    for (final o in words) {
+    for (final w in words) {
+      final o = _narrowed(w, words);
       final cy = (o.y0 + o.y1) / 2;
       (int, int)? bestLine;
       var bestOv = 0.0;
@@ -133,7 +159,7 @@ class OcrReading {
         }
       }
       if (bestLine == null) {
-        unplaced.add(o);
+        unplaced.add(w);
         continue;
       }
       final line = (lay.blocks[bestLine.$1] as ScanParagraph).lines[bestLine.$2];
@@ -149,14 +175,17 @@ class OcrReading {
         }
       }
       if (bestW < 0) {
-        unplaced.add(o);
+        unplaced.add(w);
         continue;
       }
-      (map[(bestLine.$1, bestLine.$2, bestW)] ??= []).add(o);
+      (map[(bestLine.$1, bestLine.$2, bestW)] ??= []).add(w);
     }
-    // inside one cut-out, OCR words go right to left
+    // inside one cut-out, OCR words keep Tesseract's own reading order: the
+    // boxes of doubtful words can be far too wide, so sorting by box would
+    // swap words (seen: «مطراً ناعماً» shown as «ناعا مطرا»)
+    final order = <OcrWord, int>{for (var i = 0; i < words.length; i++) words[i]: i};
     for (final l in map.values) {
-      l.sort((a, b) => b.x1.compareTo(a.x1));
+      l.sort((a, b) => order[a]!.compareTo(order[b]!));
     }
     return OcrReading(map, unplaced);
   }
