@@ -23,6 +23,33 @@ class UpdateCheckResult {
 /// Looks at the repo's GitHub Releases for a newer `app-vN` than this build.
 /// Works without a password only when the repository is public.
 class UpdateService {
+  /// `github.com/<repo>/releases/latest` redirects to the newest release's tag;
+  /// the APK of a release is at a fixed address.
+  static Future<UpdateCheckResult?> _latestFromPage(HttpClient client) async {
+    try {
+      final req = await client.headUrl(Uri.parse('https://github.com/$updateRepo/releases/latest'));
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.userAgentHeader, 'arabic-book-reader');
+      final res = await req.close().timeout(const Duration(seconds: 15));
+      await res.drain<void>();
+      final loc = res.headers.value(HttpHeaders.locationHeader) ?? '';
+      final m = RegExp(r'/releases/tag/app-v(\d+)$').firstMatch(loc);
+      if (m == null) return null;
+      final build = int.parse(m.group(1)!);
+      if (build <= appBuild) return const UpdateCheckResult();
+      return UpdateCheckResult(
+        update: AppUpdate(
+          build: build,
+          apkUrl: 'https://github.com/$updateRepo/releases/download/app-v$build/app-release.apk',
+          pageUrl: 'https://github.com/$updateRepo/releases/tag/app-v$build',
+          notes: '',
+        ),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<UpdateCheckResult> check() async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
@@ -35,6 +62,10 @@ class UpdateService {
         return const UpdateCheckResult(error: 'المستودع خاص أو غير موجود، فلا يمكن التحقق من التحديثات.');
       }
       if (res.statusCode != 200) {
+        // The API allows 60 anonymous requests an hour per network (403/429
+        // when used up); the public releases page has no such limit.
+        final viaPage = await _latestFromPage(client);
+        if (viaPage != null) return viaPage;
         return UpdateCheckResult(error: 'تعذر التحقق (رمز ${res.statusCode}).');
       }
       AppUpdate? best;
