@@ -1,0 +1,25 @@
+import json,os,subprocess,re,glob
+from PIL import Image
+NB=os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nb'); TD=os.path.join(NB,'..','td')
+T=r"C:\Program Files\Tesseract-OCR\tesseract.exe"; BOOKS=['hik','tuh','huq','nah','sir']
+def crops(b,n):
+    """line images of a cut page, cropped like the app does"""
+    L=json.load(open(f'{NB}/{b}/{n}.json')); s=Image.open(f'{NB}/{b}/{n}.png').convert('L'); u=L['unit']; p=max(6,round(.25*u)); o=[]
+    for l in (l for c in L['blocks'] if c['kind']=='paragraph' for l in c['lines']):
+        if not l['words']: o.append(None); continue
+        a=min(w['x0'] for w in l['words']); z=max(w['x1'] for w in l['words']); bl=l['baseline']
+        up=max(bl,round(1.65*u)); dn=max(l['sh']-bl,round(.9*u))
+        c=s.crop((a,l['sy'],z,l['sy']+l['sh'])); im=Image.new('L',(z-a+2*p,up+dn+2*p),255); im.paste(c,(p,p+up-bl)); o.append(im)
+    return o
+def pages(b): return sorted(int(os.path.basename(f)[:-5]) for f in glob.glob(f'{NB}/{b}/*.json'))
+def fixnum(t):
+    # Tesseract leaves a word of digits and signs in drawing order: )١( is (١), :٤٤ is ٤٤:
+    t=re.sub(r'(?<![^\s])([.،؛:!؟]*)\)([٠-٩0-9]+)\(',r'(\2)\1',t); return re.sub(r'(?<!\S)([:؛،.]{1})([٠-٩0-9]+)(?!\S)',r'\2\1',t)
+def nz(t): t=fixnum(re.sub('[\u200e\u200f\u202a-\u202e]','',t)); return re.sub(r'\s+([.،؛:!؟»])',r'\1',re.sub('[\u200e\u200f\n]',' ',t)).strip()
+def read(files,td,tag):
+    """many line images with one model load; one text per image"""
+    if not files: return []
+    lst=f'{NB}/_{tag}.txt'; open(lst,'w',newline='\n').write('\n'.join(files)+'\n')
+    o=subprocess.run([T,lst,'-','-l','ara','--tessdata-dir',f'{TD}/{td}','--psm','13'],capture_output=True,env=dict(os.environ,OMP_THREAD_LIMIT='1')).stdout.decode('utf8')
+    r=[nz(x) for x in o.split('\f')]; r=r[:len(files)] if len(r)>len(files) else r
+    assert len(r)==len(files),(len(r),len(files)); return r

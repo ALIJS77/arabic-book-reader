@@ -27,7 +27,7 @@ const int _pad = 2; // must match scan.rs
 const String ocrModel = 'kutub';
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 2;
+const int ocrVersion = 3;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the
@@ -480,11 +480,22 @@ String _unescape(String s) => s
     .replaceAll('&apos;', "'")
     .replaceAll('&amp;', '&');
 
+final _bidiRe = RegExp('[\u200e\u200f\u202a-\u202e]');
+final _noteRe = RegExp(r'^([.،؛:!؟]*)\)([٠-٩0-9]+)\($');
+final _numSignRe = RegExp(r'^([.،؛:!؟]+)([٠-٩0-9]+)$');
+
+/// Tesseract turns a word with Arabic letters into reading order but leaves a
+/// word of digits and signs as it is drawn: ")١(" is the note (١), ":٤٤" is "٤٤:".
+String fixNumberWord(String t) => t
+    .replaceAll(_bidiRe, '')
+    .replaceFirstMapped(_noteRe, (m) => '(${m[2]})${m[1]}')
+    .replaceFirstMapped(_numSignRe, (m) => '${m[2]}${m[1]}');
+
 /// Words of a Tesseract hOCR document with their boxes and confidence.
 List<OcrWord> parseHocrWords(String hocr) {
   final out = <OcrWord>[];
   for (final m in _wordRe.allMatches(hocr)) {
-    final t = _unescape((m.group(2) ?? '').replaceAll(_tagRe, '')).trim();
+    final t = fixNumberWord(_unescape((m.group(2) ?? '').replaceAll(_tagRe, '')).trim());
     if (t.isEmpty) continue;
     final title = m.group(1) ?? '';
     final b = _bboxRe.firstMatch(title);

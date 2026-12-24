@@ -242,6 +242,56 @@ fn rect_dist(a: &Comp, b: &Comp) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
+fn upper_quartile(v: &mut [i32]) -> i32 {
+    v.sort_unstable();
+    v.get(v.len() * 3 / 4).copied().unwrap_or(0)
+}
+
+/// Shaded areas (a grey tint printed as thousands of dots): their boxes. Without
+/// this the dots outvote the letters when the letter height is estimated.
+fn tints(comps: &[Comp], pw: i32, ph: i32) -> Vec<Comp> {
+    let cell = (pw / 20).max(20);
+    let dot = pw / 150;
+    let (cw, ch) = ((pw / cell + 1) as usize, (ph / cell + 1) as usize);
+    let mut cells = vec![(0u32, 0u32); cw * ch]; // dots, other pieces
+    for c in comps {
+        let e = &mut cells[((c.y0 + c.y1) / 2 / cell) as usize * cw + ((c.x0 + c.x1) / 2 / cell) as usize];
+        if c.w().max(c.h()) <= dot { e.0 += 1 } else { e.1 += 1 }
+    }
+    let mut open: Vec<bool> = cells.iter().map(|&(d, o)| d >= 60 && d >= 8 * o).collect();
+    let mut out = vec![];
+    for start in 0..open.len() {
+        if !open[start] {
+            continue;
+        }
+        let (mut stack, mut count) = (vec![start], 0);
+        open[start] = false;
+        let (mut x0, mut y0, mut x1, mut y1) = (cw, ch, 0, 0);
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % cw, i / cw);
+            count += 1;
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < cw && ny < ch && open[ny * cw + nx] {
+                    open[ny * cw + nx] = false;
+                    stack.push(ny * cw + nx);
+                }
+            }
+        }
+        // a box, not dirt strewn over the page
+        if count >= 2 && 2 * count >= (x1 - x0 + 1) * (y1 - y0 + 1) {
+            let b = Comp { x0: x0 as i32 * cell, y0: y0 as i32 * cell, x1: (x1 as i32 + 1) * cell, y1: (y1 as i32 + 1) * cell, area: 0 };
+            // the exact extent of the dots in and next to these cells
+            let mut e = Comp { x0: b.x1, y0: b.y1, x1: b.x0, y1: b.y0, area: 1 };
+            for c in comps.iter().filter(|c| c.x0 >= b.x0 && c.x1 <= b.x1 && c.y0 >= b.y0 && c.y1 <= b.y1) {
+                e = Comp { x0: e.x0.min(c.x0), y0: e.y0.min(c.y0), x1: e.x1.max(c.x1), y1: e.y1.max(c.y1), area: e.area + c.area };
+            }
+            out.push(e);
+        }
+    }
+    out
+}
+
 /// Analyse a page; returns the layout and the strip image (grayscale, w*h).
 pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
     let thr = otsu(g.px).min(200).max(60);
@@ -263,16 +313,20 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
         }
     }
 
+    let shaded = tints(&comps, pw, ph);
+    let in_tint: Vec<bool> = comps.iter().map(|c| shaded.iter().any(|t| rect_dist(c, t) < (pw / 60) as f32 && c.w().max(c.h()) <= pw / 150 || rect_dist(c, t) == 0.0)).collect();
+
     // typical letter height: median height of the larger half of components
-    let mut areas: Vec<f32> = comps.iter().enumerate().filter(|(k, _)| role[*k] == 0).map(|(_, c)| c.area as f32).collect();
-    let amed = median(&mut areas.clone());
-    let mut hs: Vec<f32> = comps
-        .iter()
-        .enumerate()
-        .filter(|(k, c)| role[*k] == 0 && c.area as f32 >= amed && c.h() >= 3)
-        .map(|(_, c)| c.h() as f32)
-        .collect();
-    let unit = median(&mut hs).max(4.0);
+    let letter_height = |least: i32| {
+        let pool = || comps.iter().enumerate().filter(|(k, c)| role[*k] == 0 && !in_tint[*k] && c.w().max(c.h()) >= least).map(|(_, c)| c);
+        let amed = median(&mut pool().map(|c| c.area as f32).collect::<Vec<_>>());
+        median(&mut pool().filter(|c| c.area as f32 >= amed && c.h() >= 3).map(|c| c.h() as f32).collect::<Vec<_>>()).max(4.0)
+    };
+    let mut unit = letter_height(0);
+    // no book is printed that small: the page is full of dotted lines to write on
+    if unit < pw as f32 / 130.0 {
+        unit = letter_height(pw / 130);
+    }
 
     // a grain of dirt: much smaller than any printed dot and with no print near
     // it. On a text line it became a "word" of its own at the empty end
@@ -283,10 +337,9 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
             dropped += 1;
         }
     }
-    areas.clear();
 
     // figures: much taller than text, or wide-and-tall
-    let mut figures: Vec<Comp> = Vec::new();
+    let mut figures: Vec<Comp> = shaded;
     for (k, c) in comps.iter().enumerate() {
         if role[k] != 0 {
             continue;
@@ -392,12 +445,14 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
         // a real line has ink of its own: pieces crossing y that cross no stronger baseline
         let (mut own, mut all) = (0f32, 0f32);
         let mut thin = true; // nothing but thin strokes, as in a footnote mark (١)
+        let mut own_h: Vec<i32> = Vec::new();
         for &k in &body_ids {
             let c = &comps[k];
             if crosses(c, y) {
                 all += c.area as f32;
                 if !baselines.iter().any(|&b| crosses(c, b)) {
                     own += c.area as f32;
+                    own_h.push(c.h());
                     thin &= (c.area as f32) < 0.12 * unit * unit;
                 }
             }
@@ -405,7 +460,21 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
         // a little ink right next to a stronger baseline is not a line but marks
         // big enough to look like a letter (hamza and shadda run together)
         let stray = own < 0.6 * unit * unit && baselines.iter().any(|&b| ((b - y).abs() as f32) < if thin { 2.2 } else { 1.3 } * unit);
-        if all > 0.0 && own >= 0.5 * all && !stray {
+        // a row of harakat over fully vowelled text that is set larger than the
+        // rest of the page (footnotes make `unit` small, so its marks pass for
+        // letters): far smaller than the letters of the line right below it
+        let marks = !own_h.is_empty()
+            && baselines.iter().filter(|&&b| b > y).min().is_some_and(|&b| {
+                let mut letters: Vec<i32> = body_ids.iter().map(|&k| &comps[k]).filter(|c| crosses(c, b)).map(|c| c.h()).collect();
+                let (h, own) = (upper_quartile(&mut letters), upper_quartile(&mut own_h));
+                if std::env::var("PDFAR_DEBUG").is_ok() {
+                    eprintln!("row {y} over {b}: own {own} letters {h} unit {unit}");
+                }
+                let (gap, h, own) = ((b - y) as f32, h as f32, own as f32);
+                // two lines are never as close as the height of a letter
+                (gap < 1.9 * h && own < 0.45 * h) || (gap < 1.4 * h && own < 0.6 * h) || (gap < 1.2 * h && own < 0.95 * h)
+            });
+        if all > 0.0 && own >= 0.5 * all && !stray && !marks {
             baselines.push(y);
         }
     }
@@ -1022,6 +1091,58 @@ mod tests {
         let lines = text_lines(&[(100, 100, 400, 120), (100, 143, 230, 163), (250, 143, 400, 163), (237, 141, 239, 158), (235, 133, 241, 138)]);
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!((lines[0].page_box[3], lines[1].page_box[1]), (120, 133), "{lines:?}");
+    }
+
+    #[test]
+    fn dots_of_a_grey_box_or_a_dotted_line_are_no_letters() {
+        let (w, h) = (900usize, 700usize);
+        let text = |px: &mut Vec<u8>| {
+            for row in 0..5 {
+                for i in 0..12 {
+                    let (x0, y0) = (100 + i * 55, 330 + row * 70);
+                    for y in y0..y0 + 24 {
+                        px[y * w + x0..y * w + x0 + 40].fill(0);
+                    }
+                }
+            }
+        };
+        let mut grey = vec![255u8; w * h];
+        text(&mut grey);
+        for y in (40..240).step_by(4) {
+            for x in (100..300).step_by(4) {
+                grey[y * w + x] = 0;
+                grey[y * w + x + 1] = 0;
+            }
+        }
+        let mut dotted = vec![255u8; w * h];
+        text(&mut dotted);
+        for y in [60, 120, 180, 240] {
+            for x in (60..840).step_by(5) {
+                for d in 0..3 {
+                    dotted[(y + d) * w + x..(y + d) * w + x + 3].fill(0);
+                }
+            }
+        }
+        for (name, px) in [("grey", &grey), ("dotted", &dotted)] {
+            let l = segment(&Gray { w, h, px }).0;
+            assert_eq!(l.unit, 24.0, "{name}");
+        }
+    }
+
+    #[test]
+    fn harakat_of_large_text_make_no_line_over_small_footnotes() {
+        // large text with a row of marks over it; the rest of the page is small print
+        let mut boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for i in 0..8 {
+            boxes.push((20 + i * 55, 80, 60 + i * 55, 116));
+            boxes.push((30 + i * 55, 56, 46 + i * 55, 70));
+        }
+        for i in 0..18 {
+            boxes.push((20 + i * 24, 200, 40 + i * 24, 220));
+        }
+        let lines = text_lines(&boxes);
+        assert_eq!(lines[0].page_box[1], 56, "{lines:?}");
+        assert_eq!(lines[0].page_box[3], 116);
     }
 
     #[test]

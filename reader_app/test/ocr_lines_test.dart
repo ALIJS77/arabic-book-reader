@@ -74,4 +74,13 @@ void main() {
     expect(isOcrNoise('ٍِ'), isTrue);
     expect(isOcrNoise('كسرى'), isFalse);
   });
+
+  test('a word of digits and signs is turned into reading order', () {
+    expect(fixNumberWord('\u200e)١(\u200e'), '(١)');
+    expect(fixNumberWord('.)١٢('), '(١٢).');
+    expect(fixNumberWord(':٤٤'), '٤٤:');
+    for (final same in ['(١)', '٢٢٨', '٤٤:', 'بهم(١).', '١٢/٣', '.', '...']) {
+      expect(fixNumberWord(same), same);
+    }
+  });
 }
