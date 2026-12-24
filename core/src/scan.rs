@@ -473,15 +473,17 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
                 .iter()
                 .map(|&m| &comps[m])
                 .filter(|o| o.x0 - xt < c.x1 && c.x0 < o.x1 + xt)
-                .map(|o| if down { o.y0 - c.y1 } else { c.y0 - o.y1 })
-                .filter(|&gp| gp > -(0.3 * unit) as i32)
+                // a mark beside a letter's own height (between tall letters
+                // of its line) is at distance 0 from it
+                .map(|o| if down { (o.y0 - c.y1).max(0) } else { (c.y0 - o.y1).max(0) })
                 .min()
         };
         let gb = below.and_then(|i| gap_to(i, true));
         let ga = above.and_then(|i| gap_to(i, false));
         let near = (0.9 * unit) as i32;
         let chosen = match (ga, gb) {
-            (Some(a), Some(b)) if a.min(b) <= near => Some(if a <= b { above.unwrap() } else { below.unwrap() }),
+            (Some(a), Some(b)) if a == b => pick_line(&c, &lines).map(|(li, _)| li),
+            (Some(a), Some(b)) if a.min(b) <= near => Some(if a < b { above.unwrap() } else { below.unwrap() }),
             (Some(a), None) if a <= near => above,
             (None, Some(b)) if b <= near => below,
             _ => None,
@@ -526,6 +528,16 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
             }
         } else {
             i += 1;
+        }
+    }
+    if std::env::var("PDFAR_DEBUG").is_ok() {
+        for (li, l) in lines.iter().enumerate() {
+            for &m in &l.members {
+                let c = &comps[m];
+                if c.y1 - l.baseline > (0.6 * unit) as i32 || l.baseline - c.y0 > (1.3 * unit) as i32 {
+                    eprintln!("line {} base {} far member {} {} {} {} role {}", li, l.baseline, c.x0, c.y0, c.x1, c.y1, role[m]);
+                }
+            }
         }
     }
     let mut line_of = vec![usize::MAX; n];
@@ -849,5 +861,32 @@ mod tests {
         let ink_page = px.iter().filter(|&&p| p == 0).count();
         let ink_strip = strip.iter().filter(|&&p| p == 0).count();
         assert_eq!(ink_page, ink_strip);
+    }
+    #[test]
+    fn dot_between_tall_letters_stays_in_its_line() {
+        // line 2 has a tall letter rising to y=128 and a dot beside it
+        // (y 132-135), inside line 2's own height; line 1 above is closer to
+        // the dot than line 2's baseline body, but the dot belongs to line 2
+        let mut boxes = vec![
+            (100, 100, 400, 120),
+            (100, 150, 165, 170),
+            (168, 128, 176, 170), // tall letter of line 2
+            (185, 150, 400, 170),
+            (178, 132, 182, 135), // dot
+        ];
+        for i in 0..10 {
+            boxes.push((20 + i * 40, 300, 50 + i * 40, 320));
+        }
+        let px = page_with_words(&boxes, 500, 400);
+        let g = Gray { w: 500, h: 400, px: &px };
+        let (lay, _, _, _) = segment(&g);
+        let lines: Vec<&LineOut> = lay
+            .blocks
+            .iter()
+            .filter_map(|b| if let Block::Paragraph { lines, .. } = b { Some(lines) } else { None })
+            .flat_map(|p| p.iter())
+            .collect();
+        assert_eq!(lines.len(), 3, "{:?}", lay.blocks);
+        assert_eq!(lines[0].page_box[3], 120, "{:?}", lines[0].page_box);
     }
 }

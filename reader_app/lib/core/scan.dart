@@ -83,14 +83,32 @@ class ScanLayout {
 class OcrWord {
   final String text;
   final int conf; // 0-100, Tesseract's own estimate
+  /// Box: strip coordinates when [line] is set (OCR of the cut lines),
+  /// else page coordinates (OCR of the whole page).
   final int x0, y0, x1, y1;
-  const OcrWord(this.text, this.conf, this.x0, this.y0, this.x1, this.y1);
-  Map<String, dynamic> toJson() => {'t': text, 'c': conf, 'b': [x0, y0, x1, y1]};
+  /// index of the text line (paragraph lines counted in order) it was read on
+  final int? line;
+  const OcrWord(this.text, this.conf, this.x0, this.y0, this.x1, this.y1, [this.line]);
+  Map<String, dynamic> toJson() => {'t': text, 'c': conf, 'b': [x0, y0, x1, y1], if (line != null) 'l': line};
   factory OcrWord.fromJson(Map<String, dynamic> j) {
     final b = (j['b'] as List).cast<int>();
-    return OcrWord(j['t'] as String, j['c'] as int, b[0], b[1], b[2], b[3]);
+    return OcrWord(j['t'] as String, j['c'] as int, b[0], b[1], b[2], b[3], j['l'] as int?);
   }
 }
+
+final _arabicLetter = RegExp(r'[\u0621-\u064A\u0671-\u06D3]');
+final _onlyMarks = RegExp(r'^[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]+$');
+
+/// Clean-up of what Tesseract writes for Arabic text: Latin punctuation the
+/// model confuses with the Arabic forms (the page has «،» but OCR says «,»).
+/// Letters are never changed here.
+String cleanOcrText(String t) {
+  if (!_arabicLetter.hasMatch(t)) return t;
+  return t.replaceAll(',', '،').replaceAll(';', '؛').replaceAll('?', '؟');
+}
+
+/// A "word" made only of harakat (no letter) is noise from decorations.
+bool isOcrNoise(String t) => _onlyMarks.hasMatch(t);
 
 /// OCR words tied to the cut-outs: reading[(block, line, word)] = OCR words.
 class OcrReading {
@@ -101,7 +119,7 @@ class OcrReading {
   String? textOf(int b, int l, int w) {
     final ws = byClip[(b, l, w)];
     if (ws == null || ws.isEmpty) return null;
-    return ws.map((e) => e.text).join(' ');
+    return ws.map((e) => cleanOcrText(e.text)).join(' ');
   }
 
   int? confOf(int b, int l, int w) {
@@ -118,7 +136,7 @@ class OcrReading {
     if (h <= 0 || o.x1 - o.x0 <= 2.5 * h) return o;
     final covered = <(int, int)>[];
     for (final w in words) {
-      if (identical(w, o)) continue;
+      if (identical(w, o) || w.line != o.line) continue;
       final ov = (w.y1 < o.y1 ? w.y1 : o.y1) - (w.y0 > o.y0 ? w.y0 : o.y0);
       if (ov < 0.5 * h) continue;
       if (w.x1 > o.x0 && w.x0 < o.x1) covered.add((w.x0, w.x1));
@@ -132,14 +150,45 @@ class OcrReading {
       if (c.$2 > x) x = c.$2;
     }
     if (best.$2 - best.$1 < 0.3 * h) return o;
-    return OcrWord(o.text, o.conf, best.$1, o.y0, best.$2, o.y1);
+    return OcrWord(o.text, o.conf, best.$1, o.y0, best.$2, o.y1, o.line);
   }
 
   static OcrReading tie(ScanLayout lay, List<OcrWord> words) {
     final map = <(int, int, int), List<OcrWord>>{};
     final unplaced = <OcrWord>[];
+    final lineIdx = <(int, int)>[
+      for (var bi = 0; bi < lay.blocks.length; bi++)
+        if (lay.blocks[bi] case final ScanParagraph p)
+          for (var li = 0; li < p.lines.length; li++) (bi, li),
+    ];
     for (final w in words) {
+      if (isOcrNoise(w.text)) continue;
       final o = _narrowed(w, words);
+      if (w.line != null) {
+        // read on one cut line: its box is in strip coordinates already
+        if (w.line! < 0 || w.line! >= lineIdx.length) {
+          unplaced.add(w);
+          continue;
+        }
+        final (bi, li) = lineIdx[w.line!];
+        final line = (lay.blocks[bi] as ScanParagraph).lines[li];
+        var bestW = -1;
+        var bestX = 0;
+        for (var wi = 0; wi < line.words.length; wi++) {
+          final cw = line.words[wi];
+          final ov = (o.x1 < cw.x1 ? o.x1 : cw.x1) - (o.x0 > cw.x0 ? o.x0 : cw.x0);
+          if (ov > bestX) {
+            bestX = ov;
+            bestW = wi;
+          }
+        }
+        if (bestW < 0) {
+          unplaced.add(w);
+        } else {
+          (map[(bi, li, bestW)] ??= []).add(w);
+        }
+        continue;
+      }
       final cy = (o.y0 + o.y1) / 2;
       (int, int)? bestLine;
       var bestOv = 0.0;
@@ -300,16 +349,47 @@ class ScanStore {
     return fut;
   }
 
+  /// OCR reads the cut lines, not the page: each line alone with white
+  /// space around it, in the strip the cut-outs come from. Decorations and
+  /// figures are left out (they gave Tesseract noise such as stray harakat),
+  /// lines that touch on the page cannot be merged or dropped, and every word
+  /// read is tied to its line by construction.
   Future<void> _runOcr(int pageNumber) async {
     await Directory(bookDir).create(recursive: true);
-    final (px, w, h) = await _render(pageNumber);
-    // BGRA -> PNG through the engine's own encoder
-    final buffer = await ui.ImmutableBuffer.fromUint8List(_bgraToRgba(px));
-    final desc = ui.ImageDescriptor.raw(buffer, width: w, height: h, pixelFormat: ui.PixelFormat.rgba8888);
-    final codec = await desc.instantiateCodec();
-    final frame = await codec.getNextFrame();
-    final png = await frame.image.toByteData(format: ui.ImageByteFormat.png);
-    frame.image.dispose();
+    final sp = await page(pageNumber);
+    final lay = sp.layout;
+    final lines = [for (final b in lay.blocks) if (b is ScanParagraph) ...b.lines];
+    final out = File('${_ocrFile(pageNumber)}.tmp');
+    if (lines.isEmpty) {
+      await out.writeAsString('[]');
+      await out.rename(_ocrFile(pageNumber));
+      return;
+    }
+    final gap = (0.8 * lay.unit).round().clamp(8, 200);
+    final margin = lay.unit.round().clamp(10, 200);
+    final w = lay.stripW + 2 * margin;
+    final tops = <int>[];
+    var y = margin;
+    for (final l in lines) {
+      tops.add(y);
+      y += l.sh + gap;
+    }
+    final h = y - gap + margin;
+    final rec = ui.PictureRecorder();
+    final canvas = ui.Canvas(rec);
+    canvas.drawRect(ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), ui.Paint()..color = const ui.Color(0xFFFFFFFF));
+    final paint = ui.Paint()..filterQuality = ui.FilterQuality.none;
+    for (var i = 0; i < lines.length; i++) {
+      final l = lines[i];
+      canvas.drawImageRect(
+          sp.strip,
+          ui.Rect.fromLTWH(0, l.sy.toDouble(), lay.stripW.toDouble(), l.sh.toDouble()),
+          ui.Rect.fromLTWH(margin.toDouble(), tops[i].toDouble(), lay.stripW.toDouble(), l.sh.toDouble()),
+          paint);
+    }
+    final img = await rec.endRecording().toImage(w, h);
+    final png = await img.toByteData(format: ui.ImageByteFormat.png);
+    img.dispose();
     final tmp = File('$bookDir/ocr-input.png');
     await tmp.writeAsBytes(png!.buffer.asUint8List(), flush: true);
     try {
@@ -318,11 +398,26 @@ class ScanStore {
         config: const OCRConfig(
           language: 'ara',
           engine: OCREngine.tesseract,
-          options: {'tessedit_pageseg_mode': '3', 'preserve_interword_spaces': '1'},
+          options: {'tessedit_pageseg_mode': '6', 'preserve_interword_spaces': '1'},
         ),
       );
-      final words = parseHocrWords(hocr);
-      final out = File('${_ocrFile(pageNumber)}.tmp');
+      final words = <OcrWord>[];
+      for (final o in parseHocrWords(hocr)) {
+        // the line the word was read on: the one its box overlaps most
+        var best = -1;
+        var bestOv = 0;
+        for (var i = 0; i < lines.length; i++) {
+          final t = tops[i], b = tops[i] + lines[i].sh;
+          final ov = (o.y1 < b ? o.y1 : b) - (o.y0 > t ? o.y0 : t);
+          if (ov > bestOv) {
+            bestOv = ov;
+            best = i;
+          }
+        }
+        if (best < 0) continue;
+        final dy = lines[best].sy - tops[best];
+        words.add(OcrWord(o.text, o.conf, o.x0 - margin, o.y0 + dy, o.x1 - margin, o.y1 + dy, best));
+      }
       await out.writeAsString(jsonEncode([for (final w in words) w.toJson()]));
       await out.rename(_ocrFile(pageNumber));
     } on PlatformException catch (e) {
@@ -331,17 +426,6 @@ class ScanStore {
       if (await tmp.exists()) await tmp.delete();
     }
   }
-}
-
-Uint8List _bgraToRgba(List<int> bgra) {
-  final out = Uint8List(bgra.length);
-  for (var i = 0; i + 3 < bgra.length; i += 4) {
-    out[i] = bgra[i + 2];
-    out[i + 1] = bgra[i + 1];
-    out[i + 2] = bgra[i];
-    out[i + 3] = 255;
-  }
-  return out;
 }
 
 final _wordRe = RegExp(r'''<span\s+class=['"]ocrx_word['"][^>]*?title=['"]([^'"]*)['"][^>]*>(.*?)</span>''', dotAll: true);
