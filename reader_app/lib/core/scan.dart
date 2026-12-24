@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
@@ -20,6 +21,19 @@ import 'pdfar.dart';
 /// Width the page is rendered at for cutting and OCR (≈ 200-300 dpi for books).
 const double scanRenderWidth = 1700;
 const int _pad = 2; // must match scan.rs
+
+/// Our own Arabic model: Tesseract's, trained further on book print. The stock
+/// one has no «،», no «ىٰ» and only the digits ٠ ١, so it could never read them.
+const String ocrModel = 'kutub';
+
+/// Bump when the model or the way it is run changes: old readings are redone.
+const int ocrVersion = 2;
+
+/// Lines are widened this much for the OCR. Arabic stacks letters and marks on
+/// one another, and Tesseract writes at most one of them per step across the
+/// image: at the natural width «لهذا» came out as «هذا». The model is trained
+/// on lines widened the same way.
+const double ocrStretch = 1.4;
 
 class ScanWord {
   final int x0, x1; // strip coordinates
@@ -97,12 +111,16 @@ class OcrWord {
 }
 
 final _arabicLetter = RegExp(r'[\u0621-\u064A\u0671-\u06D3]');
+final _direction = RegExp('[\u200e\u200f]');
+final _onlyDigits = RegExp(r'^[0-9\u0660-\u0669]+$');
+final _endMarks = RegExp(r'[.،؛:!؟»…,;?]+$');
 final _onlyMarks = RegExp(r'^[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]+$');
 
 /// Clean-up of what Tesseract writes for Arabic text: Latin punctuation the
 /// model confuses with the Arabic forms (the page has «،» but OCR says «,»).
 /// Letters are never changed here.
 String cleanOcrText(String t) {
+  t = t.replaceAll(_direction, ''); // invisible, added by Tesseract around digits
   if (!_arabicLetter.hasMatch(t)) return t;
   return t.replaceAll(',', '،').replaceAll(';', '؛').replaceAll('?', '؟');
 }
@@ -114,7 +132,12 @@ bool isOcrNoise(String t) => _onlyMarks.hasMatch(t);
 class OcrReading {
   final Map<(int, int, int), List<OcrWord>> byClip;
   final List<OcrWord> unplaced; // OCR words that fall on no text line (figures)
-  OcrReading(this.byClip, this.unplaced);
+
+  /// Cut-outs that are part of the word read on another one: the cut leaves a
+  /// full stop or a digit standing apart as its own piece, and the OCR reads it
+  /// with its word. Shown as well, it would appear twice.
+  final Map<(int, int, int), (int, int, int)> joined;
+  OcrReading(this.byClip, this.unplaced, [this.joined = const {}]);
 
   String? textOf(int b, int l, int w) {
     final ws = byClip[(b, l, w)];
@@ -236,7 +259,36 @@ class OcrReading {
     for (final l in map.values) {
       l.sort((a, b) => order[a]!.compareTo(order[b]!));
     }
-    return OcrReading(map, unplaced);
+    return OcrReading(map, unplaced, _joined(lay, map, words));
+  }
+
+  /// Only what is certain: digits under the box of a number, and a piece no wider
+  /// than the punctuation its word was read with. Anything else that was not read
+  /// stays visible as a cut-out.
+  static Map<(int, int, int), (int, int, int)> _joined(
+      ScanLayout lay, Map<(int, int, int), List<OcrWord>> map, List<OcrWord> words) {
+    final out = <(int, int, int), (int, int, int)>{};
+    map.forEach((at, read) {
+      final (bi, li, wi) = at;
+      final clips = (lay.blocks[bi] as ScanParagraph).lines[li].words;
+      final text = cleanOcrText(read.last.text);
+      if (_onlyDigits.hasMatch(text)) {
+        if (read.last.line == null) return; // its box is not in strip coordinates
+        final o = _narrowed(read.last, words);
+        for (var k = 0; k < clips.length; k++) {
+          final c = clips[k];
+          final ov = (o.x1 < c.x1 ? o.x1 : c.x1) - (o.x0 > c.x0 ? o.x0 : c.x0);
+          if (!map.containsKey((bi, li, k)) && 2 * ov > c.x1 - c.x0) out[(bi, li, k)] = at;
+        }
+        return;
+      }
+      final marks = _endMarks.firstMatch(text)?.group(0)?.length ?? 0;
+      final next = (bi, li, wi + 1);
+      if (marks == 0 || marks == text.length || wi + 1 >= clips.length || map.containsKey(next)) return;
+      final c = clips[wi + 1];
+      if (c.x1 - c.x0 <= (0.3 + 0.35 * marks) * lay.unit) out[next] = at;
+    });
+    return out;
   }
 }
 
@@ -278,7 +330,7 @@ class ScanStore {
 
   String _json(int page) => '$bookDir/p$page.json';
   String _png(int page) => '$bookDir/p$page.png';
-  String _ocrFile(int page) => '$bookDir/p$page.ocr.json';
+  String _ocrFile(int page) => '$bookDir/p$page.ocr$ocrVersion.json';
 
   bool hasOcr(int page) => File(_ocrFile(page)).existsSync();
 
@@ -349,75 +401,48 @@ class ScanStore {
     return fut;
   }
 
-  /// OCR reads the cut lines, not the page: each line alone with white
-  /// space around it, in the strip the cut-outs come from. Decorations and
-  /// figures are left out (they gave Tesseract noise such as stray harakat),
-  /// lines that touch on the page cannot be merged or dropped, and every word
-  /// read is tied to its line by construction.
+  /// OCR reads the cut lines, not the page, and one line at a time: Tesseract
+  /// sees a single line of text and nothing else, so it can neither merge lines,
+  /// drop one, nor read a decoration, and every word is tied to its line by
+  /// construction. The crop and its margin match what the model was trained on
+  /// (ocr_training/).
   Future<void> _runOcr(int pageNumber) async {
     await Directory(bookDir).create(recursive: true);
     final sp = await page(pageNumber);
     final lay = sp.layout;
     final lines = [for (final b in lay.blocks) if (b is ScanParagraph) ...b.lines];
-    final out = File('${_ocrFile(pageNumber)}.tmp');
-    if (lines.isEmpty) {
-      await out.writeAsString('[]');
-      await out.rename(_ocrFile(pageNumber));
-      return;
-    }
-    final gap = (0.8 * lay.unit).round().clamp(8, 200);
-    final margin = lay.unit.round().clamp(10, 200);
-    final w = lay.stripW + 2 * margin;
-    final tops = <int>[];
-    var y = margin;
-    for (final l in lines) {
-      tops.add(y);
-      y += l.sh + gap;
-    }
-    final h = y - gap + margin;
-    final rec = ui.PictureRecorder();
-    final canvas = ui.Canvas(rec);
-    canvas.drawRect(ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), ui.Paint()..color = const ui.Color(0xFFFFFFFF));
-    final paint = ui.Paint()..filterQuality = ui.FilterQuality.none;
-    for (var i = 0; i < lines.length; i++) {
-      final l = lines[i];
-      canvas.drawImageRect(
-          sp.strip,
-          ui.Rect.fromLTWH(0, l.sy.toDouble(), lay.stripW.toDouble(), l.sh.toDouble()),
-          ui.Rect.fromLTWH(margin.toDouble(), tops[i].toDouble(), lay.stripW.toDouble(), l.sh.toDouble()),
-          paint);
-    }
-    final img = await rec.endRecording().toImage(w, h);
-    final png = await img.toByteData(format: ui.ImageByteFormat.png);
-    img.dispose();
+    final words = <OcrWord>[];
+    final pad = (0.25 * lay.unit).round().clamp(6, 100);
     final tmp = File('$bookDir/ocr-input.png');
-    await tmp.writeAsBytes(png!.buffer.asUint8List(), flush: true);
     try {
-      final hocr = await TesseractOcr.extractHocr(
-        tmp.path,
-        config: const OCRConfig(
-          language: 'ara',
-          engine: OCREngine.tesseract,
-          options: {'tessedit_pageseg_mode': '6', 'preserve_interword_spaces': '1'},
-        ),
-      );
-      final words = <OcrWord>[];
-      for (final o in parseHocrWords(hocr)) {
-        // the line the word was read on: the one its box overlaps most
-        var best = -1;
-        var bestOv = 0;
-        for (var i = 0; i < lines.length; i++) {
-          final t = tops[i], b = tops[i] + lines[i].sh;
-          final ov = (o.y1 < b ? o.y1 : b) - (o.y0 > t ? o.y0 : t);
-          if (ov > bestOv) {
-            bestOv = ov;
-            best = i;
-          }
+      for (var i = 0; i < lines.length; i++) {
+        final l = lines[i];
+        if (l.words.isEmpty) continue;
+        final left = l.words.map((w) => w.x0).reduce(math.min);
+        final right = l.words.map((w) => w.x1).reduce(math.max);
+        // the same height around the baseline for every line, so that a lone
+        // digit is not blown up to the size of a whole line
+        final above = math.max(l.baseline, (1.65 * lay.unit).round());
+        final below = math.max(l.sh - l.baseline, (0.9 * lay.unit).round());
+        final top = pad + above - l.baseline; // where the strip row starts in the image
+        await tmp.writeAsBytes(
+            await _linePng(sp.strip, ui.Rect.fromLTWH(left.toDouble(), l.sy.toDouble(), (right - left).toDouble(), l.sh.toDouble()),
+                ui.Offset(pad.toDouble(), top.toDouble()), right - left + 2 * pad, above + below + 2 * pad),
+            flush: true);
+        int stripX(int x) => (x / ocrStretch).round() - pad + left;
+        final hocr = await TesseractOcr.extractHocr(
+          tmp.path,
+          config: const OCRConfig(
+            language: ocrModel,
+            engine: OCREngine.tesseract,
+            options: {'tessedit_pageseg_mode': '13'}, // the image is one text line
+          ),
+        );
+        for (final o in parseHocrWords(hocr)) {
+          words.add(OcrWord(o.text, o.conf, stripX(o.x0), o.y0 - top + l.sy, stripX(o.x1), o.y1 - top + l.sy, i));
         }
-        if (best < 0) continue;
-        final dy = lines[best].sy - tops[best];
-        words.add(OcrWord(o.text, o.conf, o.x0 - margin, o.y0 + dy, o.x1 - margin, o.y1 + dy, best));
       }
+      final out = File('${_ocrFile(pageNumber)}.tmp');
       await out.writeAsString(jsonEncode([for (final w in words) w.toJson()]));
       await out.rename(_ocrFile(pageNumber));
     } on PlatformException catch (e) {
@@ -425,6 +450,20 @@ class ScanStore {
     } finally {
       if (await tmp.exists()) await tmp.delete();
     }
+  }
+
+  /// The part [src] of the strip drawn at [at] on a white [w] x [h] image, which
+  /// is then widened by [ocrStretch], as PNG.
+  static Future<Uint8List> _linePng(ui.Image strip, ui.Rect src, ui.Offset at, int w, int h) async {
+    final rec = ui.PictureRecorder();
+    ui.Canvas(rec)
+      ..scale(ocrStretch, 1)
+      ..drawRect(ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), ui.Paint()..color = const ui.Color(0xFFFFFFFF))
+      ..drawImageRect(strip, src, at & src.size, ui.Paint()..filterQuality = ui.FilterQuality.high);
+    final img = await rec.endRecording().toImage((w * ocrStretch).round(), h);
+    final png = await img.toByteData(format: ui.ImageByteFormat.png);
+    img.dispose();
+    return png!.buffer.asUint8List();
   }
 }
 

@@ -74,12 +74,12 @@ jobs:
             -o ../reader_app/android/app/src/main/jniLibs build --release --lib
           ls -la ../reader_app/android/app/src/main/jniLibs/*
 
-      - name: Download Tesseract language files (Arabic + English)
-        run: |
-          mkdir -p assets/tessdata
-          curl -L --fail -o assets/tessdata/ara.traineddata https://github.com/tesseract-ocr/tessdata/raw/main/ara.traineddata
-          curl -L --fail -o assets/tessdata/eng.traineddata https://github.com/tesseract-ocr/tessdata/raw/main/eng.traineddata
-          ls -la assets/tessdata
+      # 25-27 were given to test builds installed by hand; a release must be newer
+      - name: Number this build
+        run: echo "BUILD=$(( ${{ github.run_number }} + 3 ))" >> "$GITHUB_ENV"
+
+      - name: Check the OCR model is in the repository
+        run: test "$(stat -c %s assets/tessdata/kutub.traineddata)" -gt 1000000
 
       - name: Use a fixed signing key (so new versions install over old ones)
         run: |
@@ -98,15 +98,15 @@ jobs:
       - name: Build APK
         run: >
           flutter build apk --release
-          --build-number=${{ github.run_number }}
-          --dart-define=APP_BUILD=${{ github.run_number }}
+          --build-number=${{ env.BUILD }}
+          --dart-define=APP_BUILD=${{ env.BUILD }}
           --dart-define=UPDATE_REPO=${{ github.repository }}
 
       - name: Publish to Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: app-v${{ github.run_number }}
-          name: "التطبيق – نسخة ${{ github.run_number }}"
+          tag_name: app-v${{ env.BUILD }}
+          name: "التطبيق – نسخة ${{ env.BUILD }}"
           body: |
             ${{ github.event.head_commit.message }}
 

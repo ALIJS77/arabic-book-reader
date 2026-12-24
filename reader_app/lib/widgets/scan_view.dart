@@ -211,8 +211,14 @@ class _ScanPageViewState extends State<ScanPageView> {
     for (var li = 0; li < para.lines.length; li++) {
       final line = para.lines[li];
       for (var wi = 0; wi < line.words.length; wi++) {
+        if (ocr != null && ocr.joined.containsKey((bi, li, wi))) continue; // shown with its word
         final w = line.words[wi];
-        final src = Rect.fromLTRB(w.x0.toDouble(), line.sy.toDouble(), w.x1.toDouble(), (line.sy + line.sh).toDouble());
+        var src = Rect.fromLTRB(w.x0.toDouble(), line.sy.toDouble(), w.x1.toDouble(), (line.sy + line.sh).toDouble());
+        for (var k = 0; ocr != null && k < line.words.length; k++) {
+          if (ocr.joined[(bi, li, k)] != (bi, li, wi)) continue;
+          final j = line.words[k];
+          src = src.expandToInclude(Rect.fromLTRB(j.x0.toDouble(), src.top, j.x1.toDouble(), src.bottom));
+        }
         final text = ocr?.textOf(bi, li, wi);
         if (text != null) {
           final conf = ocr!.confOf(bi, li, wi) ?? 0;

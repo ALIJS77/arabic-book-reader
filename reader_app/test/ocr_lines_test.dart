@@ -38,6 +38,34 @@ void main() {
     expect(r.unplaced, isEmpty);
   });
 
+  test('a full stop or digit cut apart is not shown twice', () {
+    ScanLayout lay(List<List<int>> clips) => ScanLayout.fromJson({
+          'page_w': 1700, 'page_h': 2400, 'unit': 42.0, 'strip_w': 600, 'strip_h': 100, 'complex': false,
+          'blocks': [
+            {'kind': 'paragraph', 'centered': false, 'lines': [
+              {'sy': 0, 'sh': 90, 'baseline': 60, 'page_box': [500, 900, 1100, 990],
+                'words': [for (final c in clips) {'x0': c[0], 'x1': c[1]}]},
+            ]},
+          ],
+        });
+    // «هرمز» and «.» are two pieces, read as one word
+    final a = OcrReading.tie(lay([[200, 330], [150, 190], [0, 12]]), const [
+      OcrWord('باد', 95, 205, 10, 325, 60, 0),
+      OcrWord('هرمز.', 95, 5, 10, 188, 60, 0),
+    ]);
+    expect(a.joined, {(0, 0, 2): (0, 0, 1)});
+    // a word that was not read stays visible, also after a full stop
+    final b = OcrReading.tie(lay([[200, 330], [90, 190], [0, 12]]), const [OcrWord('هرمز.', 95, 205, 10, 325, 60, 0)]);
+    expect(b.joined, isEmpty);
+    // ... and a lone piece after a word read without punctuation
+    final c = OcrReading.tie(lay([[200, 330], [0, 12]]), const [OcrWord('هرمز', 95, 205, 10, 325, 60, 0)]);
+    expect(c.joined, isEmpty);
+    // the page number ١١٠ is three pieces
+    final d = OcrReading.tie(lay([[67, 81], [33, 52], [0, 20]]), const [OcrWord('١١٠\u200e', 95, 2, 10, 79, 60, 0)]);
+    expect(d.joined.length, 2);
+    expect(d.textOf(0, 0, d.joined.values.first.$3), '١١٠');
+  });
+
   test('clean-up keeps letters and fixes punctuation only', () {
     expect(cleanOcrText('النار,'), 'النار،');
     expect(cleanOcrText('العائدين;'), 'العائدين؛');

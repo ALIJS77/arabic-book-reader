@@ -273,6 +273,16 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
         .map(|(_, c)| c.h() as f32)
         .collect();
     let unit = median(&mut hs).max(4.0);
+
+    // a grain of dirt: much smaller than any printed dot and with no print near
+    // it. On a text line it became a "word" of its own at the empty end
+    let grain = |c: &Comp| (c.w().max(c.h()) as f32) < 0.09 * unit;
+    for k in 0..n {
+        if role[k] == 0 && grain(&comps[k]) && !comps.iter().any(|o| !grain(o) && rect_dist(o, &comps[k]) < unit) {
+            role[k] = 1;
+            dropped += 1;
+        }
+    }
     areas.clear();
 
     // figures: much taller than text, or wide-and-tall
@@ -349,7 +359,8 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
     // horizontal ink profile of body-sized pieces peaks once per line.
     let is_body = |c: &Comp| {
         let h = c.h() as f32;
-        h >= 0.45 * unit && h <= 3.2 * unit && (c.area as f32) >= 0.12 * unit * unit
+        // tall and thin is a letter too: alef, or the digit ١ alone in a page number
+        h >= 0.45 * unit && h <= 3.2 * unit && ((c.area as f32) >= 0.12 * unit * unit || (h >= 0.7 * unit && (c.area as f32) >= 0.06 * unit * unit))
     };
     let body_ids: Vec<usize> = (0..n).filter(|&k| role[k] == 0 && is_body(&comps[k])).collect();
     let mut prof = vec![0f32; ph as usize];
@@ -380,16 +391,21 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
         }
         // a real line has ink of its own: pieces crossing y that cross no stronger baseline
         let (mut own, mut all) = (0f32, 0f32);
+        let mut thin = true; // nothing but thin strokes, as in a footnote mark (١)
         for &k in &body_ids {
             let c = &comps[k];
             if crosses(c, y) {
                 all += c.area as f32;
                 if !baselines.iter().any(|&b| crosses(c, b)) {
                     own += c.area as f32;
+                    thin &= (c.area as f32) < 0.12 * unit * unit;
                 }
             }
         }
-        if all > 0.0 && own >= 0.5 * all {
+        // a little ink right next to a stronger baseline is not a line but marks
+        // big enough to look like a letter (hamza and shadda run together)
+        let stray = own < 0.6 * unit * unit && baselines.iter().any(|&b| ((b - y).abs() as f32) < if thin { 2.2 } else { 1.3 } * unit);
+        if all > 0.0 && own >= 0.5 * all && !stray {
             baselines.push(y);
         }
     }
@@ -457,10 +473,48 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
     // pass 2: marks between lines (dots, harakat, hamza, madda) go with the
     // letter they sit on: the nearest letter straight above or below them.
     // The zone rule is only the fallback when no letter overlaps.
+    // Marks stacked on one letter (damma over hamza, kasra under shadda) move
+    // together: the outer one alone may be nearer to the other line.
     let xt = (0.15 * unit) as i32;
-    for k in pending {
+    let small = |c: &Comp| (c.w() as f32) < 0.9 * unit && (c.h() as f32) < 0.6 * unit;
+    // letters that end a hair above their baseline (often an alef) are placed
+    // first, so that their marks find them
+    pending.retain(|&k| {
         let c = comps[k];
-        let below = lines.iter().position(|l| l.baseline >= c.y1);
+        match pick_line(&c, &lines) {
+            Some((li, d)) if !small(&c) && d <= 0.35 => {
+                lines[li].add(k, &c, is_body(&c));
+                role[k] = 3;
+                false
+            }
+            _ => true,
+        }
+    });
+    let letters: Vec<Vec<usize>> = lines.iter().map(|l| l.members.clone()).collect();
+    let mut stack: Vec<usize> = (0..pending.len()).collect();
+    for i in 0..pending.len() {
+        for j in 0..i {
+            let (a, b) = (&comps[pending[i]], &comps[pending[j]]);
+            let overlap = a.x1.min(b.x1) - a.x0.max(b.x0);
+            let gap = a.y0.max(b.y0) - a.y1.min(b.y1);
+            if small(a) && small(b) && 2 * overlap >= a.w().min(b.w()) && gap <= xt {
+                let (from, to) = (stack[i], stack[j]);
+                stack.iter_mut().filter(|s| **s == from).for_each(|s| *s = to);
+            }
+        }
+    }
+    let mut tiny_left: Vec<usize> = Vec::new();
+    for (pi, &k) in pending.iter().enumerate() {
+        let c = comps[k];
+        // box of the whole stack
+        let mut g = c;
+        for (pj, &m) in pending.iter().enumerate() {
+            if stack[pj] == stack[pi] {
+                let o = &comps[m];
+                (g.x0, g.y0, g.x1, g.y1) = (g.x0.min(o.x0), g.y0.min(o.y0), g.x1.max(o.x1), g.y1.max(o.y1));
+            }
+        }
+        let below = lines.iter().position(|l| l.baseline >= g.y1);
         let above = match below {
             Some(0) => None,
             Some(i) => Some(i - 1),
@@ -468,22 +522,25 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
             None => None,
         };
         let gap_to = |li: usize, down: bool| -> Option<i32> {
-            lines[li]
-                .members
+            letters[li]
                 .iter()
                 .map(|&m| &comps[m])
-                .filter(|o| o.x0 - xt < c.x1 && c.x0 < o.x1 + xt)
+                .filter(|o| o.x0 - xt < g.x1 && g.x0 < o.x1 + xt)
                 // a mark beside a letter's own height (between tall letters
                 // of its line) is at distance 0 from it
-                .map(|o| if down { (o.y0 - c.y1).max(0) } else { (c.y0 - o.y1).max(0) })
+                .map(|o| if down { (o.y0 - g.y1).max(0) } else { (g.y0 - o.y1).max(0) })
                 .min()
         };
         let gb = below.and_then(|i| gap_to(i, true));
         let ga = above.and_then(|i| gap_to(i, false));
         let near = (0.9 * unit) as i32;
         let chosen = match (ga, gb) {
-            (Some(a), Some(b)) if a == b => pick_line(&c, &lines).map(|(li, _)| li),
+            (Some(a), Some(b)) if a == b => pick_line(&g, &lines).map(|(li, _)| li),
             (Some(a), Some(b)) if a.min(b) <= near => Some(if a < b { above.unwrap() } else { below.unwrap() }),
+            // no letter of its own line above/below it: punctuation such as «,
+            // which stands at letter height just over its baseline
+            (Some(_), None) if below.is_some_and(|i| ((lines[i].baseline - g.y1) as f32) < 0.45 * unit) => below,
+            (None, Some(b)) if above.is_some_and(|i| ((g.y0 - lines[i].baseline) as f32) < 0.35 * unit && g.y0 - lines[i].baseline < b) => above,
             (Some(a), None) if a <= near => above,
             (None, Some(b)) if b <= near => below,
             _ => None,
@@ -501,11 +558,7 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
             _ => {
                 let tiny = (c.w() as f32) < 0.35 * unit && (c.h() as f32) < 0.35 * unit;
                 if tiny {
-                    if std::env::var("PDFAR_DEBUG").is_ok() {
-                        eprintln!("drop {} {} {} {}", c.x0, c.y0, c.x1, c.y1);
-                    }
-                    role[k] = 1;
-                    dropped += 1;
+                    tiny_left.push(k);
                 } else {
                     figures.push(c);
                     role[k] = 2;
@@ -513,6 +566,38 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
                 }
             }
         }
+    }
+    // small pieces on no line: beside something kept they are part of it (the
+    // dots of a line that is only «ـ ...»); alone they are dirt from the scanner
+    loop {
+        let before = tiny_left.len();
+        tiny_left.retain(|&k| {
+            let c = comps[k];
+            if (c.area as f32) < 0.015 * unit * unit {
+                return true;
+            }
+            match figures.iter().position(|f| rect_dist(f, &c) <= 0.8 * unit && c.y0 < f.y1 + xt && f.y0 < c.y1 + xt) {
+                Some(i) => {
+                    let f = &mut figures[i];
+                    (f.x0, f.y0, f.x1, f.y1) = (f.x0.min(c.x0), f.y0.min(c.y0), f.x1.max(c.x1), f.y1.max(c.y1));
+                    role[k] = 2;
+                    owner[k] = i;
+                    false
+                }
+                None => true,
+            }
+        });
+        if tiny_left.len() == before {
+            break;
+        }
+    }
+    for k in tiny_left {
+        if std::env::var("PDFAR_DEBUG").is_ok() {
+            let c = &comps[k];
+            eprintln!("drop {} {} {} {} area {}", c.x0, c.y0, c.x1, c.y1, c.area);
+        }
+        role[k] = 1;
+        dropped += 1;
     }
     lines.retain(|l| !l.members.is_empty());
     // a "line" with no body piece is not text (stray marks): keep it, but as a figure
@@ -888,5 +973,74 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 3, "{:?}", lay.blocks);
         assert_eq!(lines[0].page_box[3], 120, "{:?}", lines[0].page_box);
+    }
+
+    fn text_lines(boxes: &[(usize, usize, usize, usize)]) -> Vec<LineOut> {
+        let mut boxes = boxes.to_vec();
+        for i in 0..10 {
+            boxes.push((20 + i * 40, 300, 50 + i * 40, 320)); // data for the statistics
+        }
+        let px = page_with_words(&boxes, 500, 400);
+        let (lay, _, _, _) = segment(&Gray { w: 500, h: 400, px: &px });
+        lay.blocks
+            .into_iter()
+            .filter_map(|b| if let Block::Paragraph { lines, .. } = b { Some(lines) } else { None })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn stacked_marks_stay_together() {
+        // damma (y 128-133) over hamza (135-140) over a letter of line 2
+        // (from 143): the damma alone is nearer to line 1, which ends at 120
+        let lines = text_lines(&[(100, 100, 400, 120), (100, 143, 400, 163), (200, 128, 206, 133), (200, 135, 206, 140)]);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!((lines[0].page_box[3], lines[1].page_box[1]), (120, 128), "{lines:?}");
+    }
+
+    #[test]
+    fn letter_sized_marks_make_no_line_of_their_own() {
+        // hamza and shadda run together: 14 x 10, as big as a small letter
+        let lines = text_lines(&[(100, 60, 400, 80), (100, 140, 400, 160), (200, 126, 214, 136)]);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[1].page_box[1], 126, "{lines:?}");
+    }
+
+    #[test]
+    fn a_quote_mark_stays_at_its_letters_height() {
+        // « stands in a gap of line 2, over its baseline (163) but not on it,
+        // right under a word of line 1
+        let lines = text_lines(&[(100, 100, 400, 120), (100, 143, 230, 163), (250, 143, 400, 163), (237, 148, 243, 157)]);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0].page_box[3], 120, "{lines:?}");
+    }
+
+    #[test]
+    fn hamza_finds_an_alef_that_ends_above_the_baseline() {
+        // line 2's alef (y 141-158) stops short of the baseline; its hamza
+        // (133-138) is 13 under line 1 and 3 over the alef
+        let lines = text_lines(&[(100, 100, 400, 120), (100, 143, 230, 163), (250, 143, 400, 163), (237, 141, 239, 158), (235, 133, 241, 138)]);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!((lines[0].page_box[3], lines[1].page_box[1]), (120, 133), "{lines:?}");
+    }
+
+    #[test]
+    fn a_grain_of_dirt_is_no_word() {
+        // letters 20 high; one grain alone at the end of the line, one beside a letter
+        let lines = text_lines(&[(200, 60, 230, 80), (240, 60, 280, 80), (60, 70, 61, 71), (290, 70, 291, 71)]);
+        assert_eq!(lines[0].page_box[0], 200);
+        assert_eq!(lines[0].page_box[2], 291);
+    }
+
+    #[test]
+    fn a_line_of_dash_and_dots_loses_nothing() {
+        let mut boxes = vec![(100, 60, 400, 80), (380, 180, 398, 185), (371, 181, 375, 185), (363, 181, 367, 185), (355, 181, 359, 185)];
+        for i in 0..10 {
+            boxes.push((20 + i * 40, 300, 50 + i * 40, 320));
+        }
+        let px = page_with_words(&boxes, 500, 400);
+        let (lay, _, _, strip) = segment(&Gray { w: 500, h: 400, px: &px });
+        assert_eq!(lay.dropped, 0, "{:?}", lay.blocks);
+        assert_eq!(strip.iter().filter(|&&p| p == 0).count(), px.iter().filter(|&&p| p == 0).count());
     }
 }
