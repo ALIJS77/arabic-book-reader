@@ -1,4 +1,4 @@
-import json,os,subprocess,re,glob
+import json,os,subprocess,re,glob,html
 from PIL import Image
 NB=os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nb'); TD=os.path.join(NB,'..','td')
 T=r"C:\Program Files\Tesseract-OCR\tesseract.exe"; BOOKS=['hik','tuh','huq','nah','sir']
@@ -13,6 +13,8 @@ def crops(b,n):
     return o
 def pages(b): return sorted(int(os.path.basename(f)[:-5]) for f in glob.glob(f'{NB}/{b}/*.json'))
 def fixnum(t):
+    # a word that starts with )1( and goes on with letters is wholly in drawing order
+    t=re.sub(r'(?<!\S)[.،؛:!؟]*\)[٠-٩0-9]+\([^\s٠-٩0-9()]*[\u0621-\u064a]\S*',lambda m:re.sub('[٠-٩0-9]+',lambda d:d[0][::-1],m[0][::-1]).translate(str.maketrans('«»','»«')),t)
     # Tesseract leaves a word of digits and signs in drawing order: )١( is (١), :٤٤ is ٤٤:
     t=re.sub(r'(?<![^\s])([.،؛:!؟]*)\)([٠-٩0-9]+)\(',r'(\2)\1',t); return re.sub(r'(?<!\S)([:؛،.]{1})([٠-٩0-9]+)(?!\S)',r'\2\1',t)
 def nz(t): t=fixnum(re.sub('[\u200e\u200f\u202a-\u202e]','',t)); return re.sub(r'\s+([.،؛:!؟»])',r'\1',re.sub('[\u200e\u200f\n]',' ',t)).strip()
@@ -20,6 +22,10 @@ def read(files,td,tag):
     """many line images with one model load; one text per image"""
     if not files: return []
     lst=f'{NB}/_{tag}.txt'; open(lst,'w',newline='\n').write('\n'.join(files)+'\n')
-    o=subprocess.run([T,lst,'-','-l','ara','--tessdata-dir',f'{TD}/{td}','--psm','13'],capture_output=True,env=dict(os.environ,OMP_THREAD_LIMIT='1')).stdout.decode('utf8')
-    r=[nz(x) for x in o.split('\f')]; r=r[:len(files)] if len(r)>len(files) else r
+    o=subprocess.run([T,lst,'-','-l','ara','--tessdata-dir',f'{TD}/{td}','--psm','13','-c','tessedit_create_hocr=1'],capture_output=True,env=dict(os.environ,OMP_THREAD_LIMIT='1')).stdout.decode('utf8')
+    # a line taken for left-to-right comes in drawing order: put it right by the boxes
+    r=[]
+    for pg in re.split("<div class='ocr_page'",o)[1:]:
+        W=[(int(x)+int(z),fixnum(re.sub('[\u200e\u200f\u202a-\u202e]','',html.unescape(re.sub('<[^>]+>','',t))).strip())) for x,z,t in re.findall(r"<span class='ocrx_word'[^>]*?bbox (\d+) \d+ (\d+) [^>]*>(.*?)</span>",pg,re.S)]
+        r.append(nz(' '.join(t for _,t in (W if re.search(r"<p class='ocr_par' dir='rtl'",pg) else sorted(W,key=lambda w:-w[0])))))
     assert len(r)==len(files),(len(r),len(files)); return r

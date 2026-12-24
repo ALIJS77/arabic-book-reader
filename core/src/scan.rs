@@ -603,7 +603,13 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
         let gb = below.and_then(|i| gap_to(i, true));
         let ga = above.and_then(|i| gap_to(i, false));
         let near = (0.9 * unit) as i32;
+        // too tall for a mark, clear of the line above and high beside the letters
+        // of the line below: a raised note number, or one bracket of it
+        let raised = c.h() as f32 >= 0.6 * unit
+            && ga.map_or(true, |a| a > xt)
+            && below.is_some_and(|i| ((lines[i].baseline - g.y1) as f32) < 1.3 * unit);
         let chosen = match (ga, gb) {
+            _ if raised => below,
             (Some(a), Some(b)) if a == b => pick_line(&g, &lines).map(|(li, _)| li),
             (Some(a), Some(b)) if a.min(b) <= near => Some(if a < b { above.unwrap() } else { below.unwrap() }),
             // no letter of its own line above/below it: punctuation such as «,
@@ -1127,6 +1133,22 @@ mod tests {
             let l = segment(&Gray { w, h, px }).0;
             assert_eq!(l.unit, 24.0, "{name}");
         }
+    }
+
+    #[test]
+    fn brackets_of_a_raised_note_stay_on_its_line() {
+        // line 1 (y 100-120) stands over a gap of line 2 (180-200) where the note
+        // (1) is printed high: y 146-162, nearer to line 1 than to a letter below
+        let mut boxes = vec![(20, 100, 480, 120), (20, 180, 200, 200), (260, 180, 480, 200)];
+        for x in [210, 222, 234] {
+            boxes.push((x, 146, x + 5, 162));
+        }
+        for i in 0..11 {
+            boxes.push((20 + i * 40, 300, 50 + i * 40, 320));
+        }
+        let lines = text_lines(&boxes);
+        assert_eq!(lines[0].page_box[3], 120, "{lines:?}");
+        assert_eq!(lines[1].page_box[1], 146);
     }
 
     #[test]

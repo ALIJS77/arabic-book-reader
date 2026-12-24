@@ -78,6 +78,7 @@ void main() {
   test('a word of digits and signs is turned into reading order', () {
     expect(fixNumberWord('\u200e)١(\u200e'), '(١)');
     expect(fixNumberWord('.)١٢('), '(١٢).');
+    expect(fixNumberWord('.)١٢(اَهيِدْهَأ\u200e'), 'أَهْدِيهَا(١٢).');
     expect(fixNumberWord(':٤٤'), '٤٤:');
     for (final same in ['(١)', '٢٢٨', '٤٤:', 'بهم(١).', '١٢/٣', '.', '...']) {
       expect(fixNumberWord(same), same);

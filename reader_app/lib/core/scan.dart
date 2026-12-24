@@ -27,7 +27,7 @@ const int _pad = 2; // must match scan.rs
 const String ocrModel = 'kutub';
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 3;
+const int ocrVersion = 4;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the
@@ -482,14 +482,24 @@ String _unescape(String s) => s
 
 final _bidiRe = RegExp('[\u200e\u200f\u202a-\u202e]');
 final _noteRe = RegExp(r'^([.،؛:!؟]*)\)([٠-٩0-9]+)\($');
+final _drawnRe = RegExp(r'^[.،؛:!؟]*\)[٠-٩0-9]+\([^\s٠-٩0-9()]*[\u0621-\u064a]\S*$');
 final _numSignRe = RegExp(r'^([.،؛:!؟]+)([٠-٩0-9]+)$');
 
 /// Tesseract turns a word with Arabic letters into reading order but leaves a
 /// word of digits and signs as it is drawn: ")١(" is the note (١), ":٤٤" is "٤٤:".
-String fixNumberWord(String t) => t
-    .replaceAll(_bidiRe, '')
-    .replaceFirstMapped(_noteRe, (m) => '(${m[2]})${m[1]}')
-    .replaceFirstMapped(_numSignRe, (m) => '${m[2]}${m[1]}');
+/// In a line it takes for left-to-right even the letters stay as drawn: ".)١(اهدي".
+String fixNumberWord(String t) {
+  t = t.replaceAll(_bidiRe, '');
+  if (_drawnRe.hasMatch(t)) {
+    // the digits of a number are already in order
+    return String.fromCharCodes(t.runes.toList().reversed)
+        .replaceAllMapped(RegExp('[٠-٩0-9]+'), (m) => m[0]!.split('').reversed.join())
+        .replaceAllMapped(RegExp('[«»]'), (m) => m[0] == '«' ? '»' : '«');
+  }
+  return t
+      .replaceFirstMapped(_noteRe, (m) => '(${m[2]})${m[1]}')
+      .replaceFirstMapped(_numSignRe, (m) => '${m[2]}${m[1]}');
+}
 
 /// Words of a Tesseract hOCR document with their boxes and confidence.
 List<OcrWord> parseHocrWords(String hocr) {

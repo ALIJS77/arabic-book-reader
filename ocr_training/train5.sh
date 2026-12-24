@@ -10,6 +10,6 @@ for k in "$@"; do
   while [ "$(it)" -lt $k ] && kill -0 $T 2>/dev/null; do sleep 10; done
   i=$(it); M=$N-$k; mkdir -p ../td/$M; cp ck$N/ara_checkpoint ../td/$M/ck
   "$P/lstmtraining.exe" --stop_training --convert_to_int --continue_from ../td/$M/ck --traineddata lang/ara/ara.traineddata --model_output ../td/$M/ara.traineddata >/dev/null 2>&1; rm -f ../td/$M/ck
-  echo "== $M iter $i $(date +%T)"; python -X utf8 ../tools3/measure.py $M $i "$N" | grep '^p'; python -X utf8 ../tools3/nbev.py $M 1.4
+  echo "== $M iter $i $(date +%T)"; python -X utf8 ../tools3/measure.py $M $i "$N" | grep '^p'; python -X utf8 ../tools3/nbev.py $M 1.4; python -X utf8 ../tools3/nbev.py $M 1.4 -2
 done
 wait $T; echo done
