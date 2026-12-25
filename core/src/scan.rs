@@ -247,6 +247,27 @@ fn upper_quartile(v: &mut [i32]) -> i32 {
     v.get(v.len() * 3 / 4).copied().unwrap_or(0)
 }
 
+/// Height of the letters by the ink they hold: half of the page's ink is in
+/// pieces at least this tall. Harakat are many but hold little ink.
+fn height_by_area(comps: &[Comp], role: &[u8], skip: &[bool], pw: i32, ph: i32) -> f32 {
+    let mut v: Vec<(i32, i64)> = comps
+        .iter()
+        .enumerate()
+        .filter(|(k, c)| role[*k] == 0 && !skip[*k] && c.w() < pw / 3 && c.h() < ph / 12)
+        .map(|(_, c)| (c.h(), c.area as i64))
+        .collect();
+    v.sort_unstable();
+    let half = v.iter().map(|x| x.1).sum::<i64>() / 2;
+    let mut sum = 0;
+    for (h, a) in v {
+        sum += a;
+        if sum >= half {
+            return h as f32;
+        }
+    }
+    0.0
+}
+
 /// Shaded areas (a grey tint printed as thousands of dots): their boxes. Without
 /// this the dots outvote the letters when the letter height is estimated.
 fn tints(comps: &[Comp], pw: i32, ph: i32) -> Vec<Comp> {
@@ -326,6 +347,14 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
     // no book is printed that small: the page is full of dotted lines to write on
     if unit < pw as f32 / 130.0 {
         unit = letter_height(pw / 130);
+    }
+
+    // fully vowelled text: harakat outnumber the letters and pull `unit` down,
+    // letters that touch the next line then pass for figures. By ink the letters
+    // win; elsewhere both ways agree (1.0-1.15 in fifteen books of other print)
+    let tall = height_by_area(&comps, &role, &in_tint, pw, ph) / 1.04;
+    if tall > 1.15 * unit && tall < 1.75 * unit {
+        unit = tall;
     }
 
     // a grain of dirt: much smaller than any printed dot and with no print near
@@ -472,13 +501,49 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
                 }
                 let (gap, h, own) = ((b - y) as f32, h as f32, own as f32);
                 // two lines are never as close as the height of a letter
-                (gap < 1.9 * h && own < 0.45 * h) || (gap < 1.4 * h && own < 0.6 * h) || (gap < 1.2 * h && own < 0.95 * h)
+                (gap < 1.9 * h && own < 0.45 * h) || (gap < 1.7 * h && own < 0.55 * h) || (gap < 1.4 * h && own < 0.6 * h) || (gap < 1.2 * h && own < 0.95 * h)
             });
-        if all > 0.0 && own >= 0.5 * all && !stray && !marks {
+        // the same for a row of kasras and dots right under its line: in fully
+        // vowelled text the next line may be too far down for the rule above
+        let under = !own_h.is_empty()
+            && baselines.iter().filter(|&&b| b < y).max().is_some_and(|&b| {
+                let mut letters: Vec<i32> = body_ids.iter().map(|&k| &comps[k]).filter(|c| crosses(c, b)).map(|c| c.h()).collect();
+                let (h, own) = (upper_quartile(&mut letters) as f32, upper_quartile(&mut own_h) as f32);
+                ((y - b) as f32) < 1.1 * h && own < 0.5 * h
+            });
+        if all > 0.0 && own >= 0.5 * all && !stray && !marks && !under {
             baselines.push(y);
         }
     }
     baselines.sort();
+    // Rows of harakat that still passed for lines: with all lines known, so is
+    // the way from one to the next. No two lines are closer than half of it, so
+    // of such a pair the one with the clearly smaller pieces is a row of marks.
+    if baselines.len() >= 5 {
+        let mut d: Vec<i32> = baselines.windows(2).map(|w| w[1] - w[0]).collect();
+        d.sort();
+        let pitch = d[d.len() / 2] as f32;
+        let height = |b: i32, other: i32| {
+            let mut h: Vec<i32> = body_ids.iter().map(|&k| &comps[k]).filter(|c| crosses(c, b) && !crosses(c, other)).map(|c| c.h()).collect();
+            if h.is_empty() { 0.0 } else { upper_quartile(&mut h) as f32 }
+        };
+        let mut i = 0;
+        while i + 1 < baselines.len() {
+            let (a, b) = (baselines[i], baselines[i + 1]);
+            if ((b - a) as f32) < 0.5 * pitch {
+                let (ha, hb) = (height(a, b), height(b, a));
+                if ha < 0.8 * hb && ha < 0.95 * unit {
+                    baselines.remove(i);
+                    continue;
+                }
+                if hb < 0.6 * ha && hb < 0.95 * unit {
+                    baselines.remove(i + 1);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
     let mut lines: Vec<LineAcc> = baselines.iter().map(|&b| LineAcc { baseline: b, ..Default::default() }).collect();
 
     // which line a piece belongs to: a piece crossing a baseline belongs to it;
@@ -605,9 +670,16 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
         let near = (0.9 * unit) as i32;
         // too tall for a mark, clear of the line above and high beside the letters
         // of the line below: a raised note number, or one bracket of it
-        let raised = c.h() as f32 >= 0.6 * unit
-            && ga.map_or(true, |a| a > xt)
-            && below.is_some_and(|i| ((lines[i].baseline - g.y1) as f32) < 1.3 * unit);
+        let over = below.map_or(f32::MAX, |i| (lines[i].baseline - g.y1) as f32);
+        let raised = (c.h() as f32 >= 0.6 * unit && ga.map_or(true, |a| a > xt) && over < 1.3 * unit)
+            // a smaller number: it stands in the space between two words, where
+            // no mark can be, and well clear of the line above
+            || (c.h() as f32 >= 0.33 * unit
+                && gb.is_none()
+                && ga.map_or(true, |a| a as f32 > 0.3 * unit)
+                && above.map_or(true, |i| (c.y0 - lines[i].baseline) as f32 > 0.75 * unit)
+                && over > 0.35 * unit
+                && over < 1.3 * unit);
         let chosen = match (ga, gb) {
             _ if raised => below,
             (Some(a), Some(b)) if a == b => pick_line(&g, &lines).map(|(li, _)| li),
@@ -675,10 +747,19 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
         dropped += 1;
     }
     lines.retain(|l| !l.members.is_empty());
-    // a "line" with no body piece is not text (stray marks): keep it, but as a figure
+    // a "line" with no body piece is not text (stray marks): keep it, but as a figure.
+    // So is a printed rule, single or triple, with nothing but dirt beside it: read
+    // as text it makes up words.
+    let rule = |c: &Comp| c.w() as f32 > 6.0 * unit && (c.area as f32) < 0.6 * unit * c.w() as f32;
+    // dirt, or a bit broken off a rule
+    let dirt = |c: &Comp| {
+        (c.w().max(c.h()) as f32) < 0.2 * unit || (c.w() as f32 > unit && (c.h() as f32) < 0.35 * unit)
+    };
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].body.is_empty() {
+        let only_rules = lines[i].members.iter().any(|&m| rule(&comps[m]))
+            && lines[i].members.iter().all(|&m| rule(&comps[m]) || dirt(&comps[m]));
+        if lines[i].body.is_empty() || only_rules {
             let l = lines.remove(i);
             let f = Comp { x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1, area: 0 };
             figures.push(f);
@@ -1152,6 +1233,35 @@ mod tests {
     }
 
     #[test]
+    fn a_small_raised_note_number_goes_to_the_line_it_stands_in() {
+        // a lone digit 11 high (unit 20) in a word space of line 2, printed high
+        let mut boxes = vec![(20, 100, 480, 120), (20, 180, 200, 200), (240, 180, 480, 200), (217, 148, 224, 159)];
+        for i in 0..11 {
+            boxes.push((20 + i * 40, 300, 50 + i * 40, 320));
+        }
+        let lines = text_lines(&boxes);
+        assert_eq!(lines[0].page_box[3], 120, "{lines:?}");
+        assert_eq!(lines[1].page_box[1], 148);
+    }
+
+    #[test]
+    fn close_rows_of_marks_are_taken_out_but_every_real_line_stays() {
+        // five lines 52 apart and the one of `text_lines`; over the fourth stands a row of large harakat
+        let mut boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for l in 0..5 {
+            for i in 0..11 {
+                boxes.push((20 + i * 40, 28 + l * 52, 50 + i * 40, 48 + l * 52));
+            }
+        }
+        for i in 0..9 {
+            boxes.push((30 + i * 45, 166, 44 + i * 45, 180));
+        }
+        let lines = text_lines(&boxes);
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(lines[3].page_box[1], 166);
+    }
+
+    #[test]
     fn harakat_of_large_text_make_no_line_over_small_footnotes() {
         // large text with a row of marks over it; the rest of the page is small print
         let mut boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -1165,6 +1275,58 @@ mod tests {
         let lines = text_lines(&boxes);
         assert_eq!(lines[0].page_box[1], 56, "{lines:?}");
         assert_eq!(lines[0].page_box[3], 116);
+    }
+
+    #[test]
+    fn harakat_under_large_text_make_no_line_of_their_own() {
+        // a row of marks right under large text, the next line far below
+        let mut boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for i in 0..8 {
+            boxes.push((20 + i * 55, 40, 60 + i * 55, 76));
+            boxes.push((30 + i * 55, 86, 46 + i * 55, 100));
+        }
+        for i in 0..18 {
+            boxes.push((20 + i * 24, 200, 40 + i * 24, 220));
+        }
+        let lines = text_lines(&boxes);
+        assert_eq!(lines[0].page_box[1], 40, "{lines:?}");
+        assert_eq!(lines[0].page_box[3], 100);
+        assert_eq!(lines[1].page_box[1], 200);
+    }
+
+    #[test]
+    fn many_harakat_do_not_make_the_letters_smaller() {
+        let (w, h) = (900usize, 500usize);
+        let mut boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for row in 0..4 {
+            for i in 0..12 {
+                let (x, y) = (60 + i * 60, 60 + row * 100);
+                boxes.push((x, y, x + 45, y + 32));
+                // over each letter a shadda and a damma, a tanween under it
+                boxes.push((x + 4, y - 16, x + 22, y - 2));
+                boxes.push((x + 26, y - 18, x + 42, y - 2));
+                boxes.push((x + 4, y + 36, x + 20, y + 50));
+            }
+        }
+        let px = page_with_words(&boxes, w, h);
+        let l = segment(&Gray { w, h, px: &px }).0;
+        assert!(l.unit > 28.0, "{}", l.unit);
+        assert!(l.blocks.iter().all(|b| matches!(b, Block::Paragraph { .. })), "{:?}", l.blocks);
+    }
+
+    #[test]
+    fn a_tilted_triple_rule_is_no_line_of_text() {
+        let mut words: Vec<_> = (0..4).flat_map(|r| (0..10).map(move |k| (200 + k * 90, 300 + r * 80, 260 + k * 90, 330 + r * 80))).collect();
+        // three rules, each stepping down a little on the way
+        words.extend((0..3).flat_map(|r| (0..30).filter(move |k| r > 0 || *k != 25).map(move |k| (200 + k * 30, 200 + r * 9 + k / 2, 230 + k * 30, 204 + r * 9 + k / 2))));
+        let count = |w: &[(usize, usize, usize, usize)]| {
+            let l = segment(&Gray { w: 1300, h: 1700, px: &page_with_words(w, 1300, 1700) }).0;
+            let n = l.blocks.iter().map(|b| if let Block::Paragraph { lines, .. } = b { lines.len() } else { 0 }).sum::<usize>();
+            (n, l.blocks.len() - l.blocks.iter().filter(|b| matches!(b, Block::Paragraph { .. })).count())
+        };
+        let (lines, figures) = count(&words);
+        assert_eq!(lines, 4);
+        assert!(figures >= 1); // still shown
     }
 
     #[test]

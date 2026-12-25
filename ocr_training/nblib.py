@@ -18,6 +18,23 @@ def fixnum(t):
     # Tesseract leaves a word of digits and signs in drawing order: )١( is (١), :٤٤ is ٤٤:
     t=re.sub(r'(?<![^\s])([.،؛:!؟]*)\)([٠-٩0-9]+)\(',r'(\2)\1',t); return re.sub(r'(?<!\S)([:؛،.]{1})([٠-٩0-9]+)(?!\S)',r'\2\1',t)
 def nz(t): t=fixnum(re.sub('[\u200e\u200f\u202a-\u202e]','',t)); return re.sub(r'\s+([.،؛:!؟»])',r'\1',re.sub('[\u200e\u200f\n]',' ',t)).strip()
+NUM='[٠-٩0-9]+(?:[:/.,،-][٠-٩0-9]+)*'
+def ornum(t,rtl):
+    """same as fixNumberWord in the app: a word with a number, into reading order"""
+    if not re.search('[٠-٩0-9]',t): return t
+    turn=lambda x:x[::-1]; redraw=lambda x:re.sub(NUM,lambda m:m[0][::-1],x[::-1])
+    if not re.search('[\u0621-\u064a]',t):
+        o=re.search(r'[(\[]',t); c=re.search(r'[)\]]',t)
+        return t if o and c and c.start()>o.start() else redraw(t)
+    if rtl: return re.sub(NUM,lambda m:m[0][::-1],t)
+    return t if re.match('[\u0621-\u064a]',t) else redraw(t).translate(str.maketrans('«»','»«'))
+def numrun(W):
+    # numbers next to each other come from left to right even in a right-to-left line: «[٤٤٠] ٤٥-»
+    o=[]; run=[]
+    for w in W+[(0,'ا')]:
+        if re.search('[٠-٩0-9]',w[1]) and not re.search('[\u0621-\u064a]',w[1]): run.append(w); continue
+        o+=sorted(run,key=lambda w:-w[0]); run=[]; o.append(w)
+    return o[:-1]
 def read(files,td,tag):
     """many line images with one model load; one text per image"""
     if not files: return []
@@ -26,6 +43,6 @@ def read(files,td,tag):
     # a line taken for left-to-right comes in drawing order: put it right by the boxes
     r=[]
     for pg in re.split("<div class='ocr_page'",o)[1:]:
-        W=[(int(x)+int(z),fixnum(re.sub('[\u200e\u200f\u202a-\u202e]','',html.unescape(re.sub('<[^>]+>','',t))).strip())) for x,z,t in re.findall(r"<span class='ocrx_word'[^>]*?bbox (\d+) \d+ (\d+) [^>]*>(.*?)</span>",pg,re.S)]
-        r.append(nz(' '.join(t for _,t in (W if re.search(r"<p class='ocr_par' dir='rtl'",pg) else sorted(W,key=lambda w:-w[0])))))
+        rtl=bool(re.search(r"<p class='ocr_par' dir='rtl'",pg)); W=[(int(x)+int(z),ornum(re.sub('[\u200e\u200f\u202a-\u202e]','',html.unescape(re.sub('<[^>]+>','',t))).strip(),rtl)) for x,z,t in re.findall(r"<span class='ocrx_word'[^>]*?bbox (\d+) \d+ (\d+) [^>]*>(.*?)</span>",pg,re.S)]
+        r.append(nz(' '.join(t for _,t in (numrun(W) if rtl else sorted(W,key=lambda w:-w[0])))))
     assert len(r)==len(files),(len(r),len(files)); return r

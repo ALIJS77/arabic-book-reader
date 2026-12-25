@@ -283,7 +283,7 @@ pub extern "C" fn pdfar_pipeline_version() -> u32 {
 }
 
 /// Version of the scanned-page segmentation (cache key for strips).
-pub const SCAN_VERSION: u32 = 6;
+pub const SCAN_VERSION: u32 = 9;
 
 #[no_mangle]
 pub extern "C" fn pdfar_scan_version() -> u32 {

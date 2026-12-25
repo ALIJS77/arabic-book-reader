@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:book_reader/core/ocr_vote.dart';
 import 'package:book_reader/core/scan.dart';
+import 'package:book_reader/core/word_list.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 List<OcrWord> line(String t, [int conf = 90]) {
@@ -20,6 +21,15 @@ void main() {
     expect(vote(['فيالبيت الكبير', 'في البيت الكبير', 'في البيت الكبير']), 'في البيت الكبير');
     expect(vote(['', 'نعم', 'نعم']), 'نعم');
     expect(vote(['', '']), '');
+  });
+
+  test('a reading that is no word gives way to one that is', () {
+    final words = WordList(['المنع', 'أسرى', 'قال', '-أسدى']);
+    String v(List<String> r) => voteLine([for (final t in r) line(t)], words).map((w) => w.text).join(' ');
+    expect(v(['قال الْمَنْمِ،', 'قال الْمَنْمِ،', 'قال الْمَنْعِ،']), 'قال الْمَنْعِ،');
+    expect(v(['الْمَنْمِ،', 'الْمَنْمِ،', 'الْمَنْعِ.']), 'الْمَنْمِ،'); // other signs
+    expect(v(['أسدى', 'أسدى', 'أسرى']), 'أسدى'); // rare, but a word
+    expect(v(['زرارة', 'زرارة', 'زرارا']), 'زرارة'); // a name nobody knows better
   });
 
   test('a word with no agreement is marked doubtful', () {

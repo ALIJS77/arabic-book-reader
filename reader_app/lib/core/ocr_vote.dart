@@ -4,6 +4,7 @@
 import 'dart:math' as math;
 
 import 'scan.dart' show OcrWord;
+import 'word_list.dart';
 
 /// Readings [a] and [b] say the same: a third one cannot change the vote.
 bool sameReading(List<OcrWord> a, List<OcrWord> b) {
@@ -57,8 +58,9 @@ int _middle(List<String> t) {
 }
 
 /// The words of a line from its [readings]. A word keeps the box of the reading
-/// it is taken from. One no two readings agree on is marked doubtful.
-List<OcrWord> voteLine(List<List<OcrWord>> readings) {
+/// it is taken from. One no two readings agree on is marked doubtful. With
+/// [words], a reading that is no word gives way to one that is.
+List<OcrWord> voteLine(List<List<OcrWord>> readings, [WordList? words]) {
   if (readings.length == 1) return readings.single;
   final pivot = _middle([for (final r in readings) r.map((w) => w.text).join(' ')]);
   final base = readings[pivot];
@@ -94,14 +96,18 @@ List<OcrWord> voteLine(List<List<OcrWord>> readings) {
     final texts = [for (final c in s) c.map((w) => w.text).join(' ')];
     final votes = [for (final t in texts) texts.where((x) => x == t).length];
     final most = votes.reduce(math.max);
-    if (most * 2 > texts.length) {
+    final middle = most * 2 > texts.length ? votes.indexOf(most) : _middle(texts);
+    final better = s[middle].length == 1 ? words?.better(texts[middle], texts) : null;
+    if (better != null) {
+      out.addAll([for (final o in s[better]) _with(o, math.min(o.conf, 50))]);
+    } else if (most * 2 > texts.length) {
       final same = [for (var i = 0; i < s.length; i++) if (votes[i] == most) s[i]];
       for (var w = 0; w < same.first.length; w++) {
         final o = same.first[w];
         out.add(_with(o, same.map((c) => c[w].conf).reduce(math.max)));
       }
     } else {
-      out.addAll([for (final o in s[_middle(texts)]) _with(o, math.min(o.conf, 50))]);
+      out.addAll([for (final o in s[middle]) _with(o, math.min(o.conf, 50))]);
     }
   }
   return out;

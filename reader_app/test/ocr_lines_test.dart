@@ -23,6 +23,15 @@ void main() {
     ],
   });
 
+  test('marks no print has are taken out', () {
+    expect(cleanMarks('الشّّيح'), 'الشّيح');
+    expect(cleanMarks('كَُتب'), 'كَتب');
+    expect(cleanMarks('ِكتاب'), 'كتاب');
+    for (final t in ['مُحَمَّدٌ', 'كلاًّ', 'هٰذا', 'عَلَىٰ', 'ٍِ'.substring(0, 1), 'شَيءٍ،']) {
+      expect(cleanMarks(t), t);
+    }
+  });
+
   test('line-read words go to their cut-outs', () {
     const ocr = [
       OcrWord('ٍِ', 0, 100, 10, 140, 30, 0), // noise
@@ -36,6 +45,25 @@ void main() {
     expect([for (var i = 0; i < 3; i++) r.textOf(1, 0, i)], ['أهل', 'البيت،', 'كان']);
     expect([for (var i = 0; i < 2; i++) r.textOf(2, 0, i)], ['المدينة', 'وكان؟']);
     expect(r.unplaced, isEmpty);
+  });
+
+  test('a word whose box drifted into a wide gap finds its cut-out', () {
+    final lay = ScanLayout.fromJson({
+      'page_w': 1700, 'page_h': 2400, 'unit': 26.0, 'strip_w': 1400, 'strip_h': 100, 'complex': false,
+      'blocks': [
+        {'kind': 'paragraph', 'centered': false, 'lines': [
+          {'sy': 0, 'sh': 70, 'baseline': 50, 'page_box': [100, 900, 1500, 970],
+            'words': [for (final c in [[1335, 1348], [1310, 1323], [1280, 1300], [106, 169], [0, 99]]) {'x0': c[0], 'x1': c[1]}]},
+        ]},
+      ],
+    });
+    final o = OcrReading.tie(lay, const [
+      OcrWord('٢٠٠', 90, 1116, 10, 1346, 60, 0),
+      OcrWord('نهج', 90, 494, 10, 995, 60, 0),
+      OcrWord('البلاغة', 90, 2, 10, 100, 60, 0),
+    ]);
+    expect([o.textOf(0, 0, 3), o.textOf(0, 0, 4)], ['نهج', 'البلاغة']);
+    expect(o.unplaced, isEmpty);
   });
 
   test('a word cut in two and read whole is not shown twice', () {
@@ -82,6 +110,26 @@ void main() {
     // ... and a lone piece after a word read without punctuation
     final c = OcrReading.tie(lay([[200, 330], [0, 12]]), const [OcrWord('هرمز', 95, 205, 10, 325, 60, 0)]);
     expect(c.joined, isEmpty);
+    // «السفر؟», «والقذيفة؟!!» and «"المؤمن»: the signs are pieces of their own
+    final q = OcrReading.tie(lay([[200, 330], [150, 180]]), const [OcrWord('السفر؟', 95, 205, 10, 325, 60, 0)]);
+    expect(q.joined, {(0, 0, 1): (0, 0, 0)});
+    final e = OcrReading.tie(lay([[200, 330], [150, 180], [130, 137], [110, 117]]), const [OcrWord('والقذيفة؟!!', 95, 205, 10, 325, 60, 0)]);
+    expect(e.joined.length, 3);
+    final e2 = OcrReading.tie(lay([[200, 330], [150, 180], [130, 137], [110, 117]]),
+        const [OcrWord('والقذيفة؟', 95, 235, 10, 325, 60, 0), OcrWord('!!', 60, 200, 10, 230, 60, 0)]);
+    expect(e2.joined.length, 3);
+    // «؟!» stuck together, as on a real page
+    final e3 = OcrReading.tie(lay([[172, 322], [120, 156], [100, 107]]), const [OcrWord('والقذيفة؟!!', 89, 102, 10, 318, 60, 0)]);
+    expect(e3.joined.length, 2);
+    final o = OcrReading.tie(lay([[345, 363], [200, 330]]), const [OcrWord('"المؤمن', 95, 205, 10, 325, 60, 0)]);
+    expect(o.joined, {(0, 0, 0): (0, 0, 1)});
+    // a raised note «(١)» under the box of its word, and a short word that is not
+    final n = OcrReading.tie(lay([[200, 330], [140, 190]]), const [OcrWord('بمسلم"(١)', 95, 145, 10, 325, 60, 0)]);
+    expect(n.joined.length, 1);
+    final m = OcrReading.tie(lay([[200, 330], [140, 190]]), const [OcrWord('بمسلم"(١)', 95, 205, 10, 325, 60, 0)]);
+    expect(m.joined, isEmpty);
+    final f = OcrReading.tie(lay([[200, 330], [170, 182]]), const [OcrWord('٨٧.', 95, 205, 10, 325, 60, 0)]);
+    expect(f.joined.length, 1);
     // the page number ١١٠ is three pieces
     final d = OcrReading.tie(lay([[67, 81], [33, 52], [0, 20]]), const [OcrWord('١١٠\u200e', 95, 2, 10, 79, 60, 0)]);
     expect(d.joined.length, 2);
@@ -100,9 +148,16 @@ void main() {
   test('a word of digits and signs is turned into reading order', () {
     expect(fixNumberWord('\u200e)١(\u200e'), '(١)');
     expect(fixNumberWord('.)١٢('), '(١٢).');
-    expect(fixNumberWord('.)١٢(اَهيِدْهَأ\u200e'), 'أَهْدِيهَا(١٢).');
+    expect(fixNumberWord('.)١٢(اَهيِدْهَأ\u200e', rtl: false), 'أَهْدِيهَا(١٢).');
     expect(fixNumberWord(':٤٤'), '٤٤:');
-    for (final same in ['(١)', '٢٢٨', '٤٤:', 'بهم(١).', '١٢/٣', '.', '...']) {
+    expect(fixNumberWord(']٤٤٠['), '[٤٤٠]');
+    expect(fixNumberWord('-٤٥'), '٤٥-');
+    expect(fixNumberWord('.٣٠٣:٤٣'), '٣٠٣:٤٣.');
+    // digits stuck to letters come turned round, in a left-to-right line all does
+    expect(fixNumberWord('حَرْباً(٦٢٠٤)'), 'حَرْباً(٤٠٢٦)');
+    expect(fixNumberWord('الطاهرة:٢١١/٢'), 'الطاهرة:٢/١١٢');
+    expect(fixNumberWord('،٢٠٩ح', rtl: false), 'ح٢٠٩،');
+    for (final same in ['(١)', '٢٢٨', 'بهم(١).', '١٢/٣', '.', '...']) {
       expect(fixNumberWord(same), same);
     }
   });

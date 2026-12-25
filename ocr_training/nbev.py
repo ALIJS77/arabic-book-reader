@@ -13,14 +13,14 @@ def diff(a,b):
     for k,i,j,x,y in difflib.SequenceMatcher(None,a,b,autojunk=False).get_opcodes():
         if k!='equal': w+=max(j-i,1 if y>x else 0); o.append(f"{' '.join(a[i:j])} -> {' '.join(b[x:y])}")
     return w,len(a),o
-GT='gt2' if '-2' in sys.argv else 'gt'; T=[0]*3; J=[]
+GT='gt2' if '-2' in sys.argv else 'gt3' if '-3' in sys.argv else 'gt'; T=[0]*3; J=[]
 for f in sorted(os.listdir(f'{NB}/{GT}')):
-    b,n=f[:-4].split('_'); g=open(f'{NB}/{GT}/{f}',encoding='utf8').read().split('\n'); g=g[:-1] if g[-1]=='' else g; c=crops(b,int(n)); g+=['']*(len(c)-len(g)) if GT=='gt2' else []; assert len(c)==len(g),(f,len(c),len(g))
+    b,n=f[:-4].split('_'); g=open(f'{NB}/{GT}/{f}',encoding='utf8').read().split('\n'); g=g[:-1] if g[-1]=='' else g; c=crops(b,int(n)); g+=['']*(len(c)-len(g)) if GT!='gt' else []; assert len(c)==len(g),(f,len(c),len(g))
     for i,(im,t) in enumerate(zip(c,g)):
         if im is None or not t: continue
         p=f'{NB}/l/_{os.path.basename(m)}_{GT}{b}{n}_{i}.png'; im.resize((round(im.size[0]*s),im.size[1]),3).save(p); J.append((b,t,p))
 R=read([j[2] for j in J],m,'ev'+GT+os.path.basename(m))
-for b in BOOKS:
+for b in dict.fromkeys(j[0] for j in J):
     w=W=l=0; E=[]
     for (bb,t,_),r in zip(J,R):
         if bb!=b: continue

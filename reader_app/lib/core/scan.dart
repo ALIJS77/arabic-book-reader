@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'ocr_engine.dart';
 import 'honorifics.dart';
 import 'ocr_vote.dart';
+import 'word_list.dart';
 import '../widgets/page_image.dart';
 import 'pdfar.dart';
 
@@ -32,7 +33,7 @@ const int _pad = 2; // must match scan.rs
 const List<String> ocrModels = ['kutub', 'kutub2', 'kutub3'];
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 7;
+const int ocrVersion = 10;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the
@@ -119,6 +120,8 @@ final _arabicLetter = RegExp(r'[\u0621-\u064A\u0671-\u06D3]');
 final _direction = RegExp('[\u200e\u200f]');
 final _onlyDigits = RegExp(r'^[0-9\u0660-\u0669]+$');
 final _endMarks = RegExp(r'[.،؛:!؟»…,;?]+$');
+final _endSigns = RegExp(r'[.،؛:!؟»…,;?"”)(\[\]0-9\u0660-\u0669]+$');
+final _openQuote = RegExp('^["“”«]');
 final _onlyMarks = RegExp(r'^[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]+$');
 
 /// Clean-up of what Tesseract writes for Arabic text: Latin punctuation the
@@ -184,6 +187,7 @@ class OcrReading {
   static OcrReading tie(ScanLayout lay, List<OcrWord> words) {
     final map = <(int, int, int), List<OcrWord>>{};
     final unplaced = <OcrWord>[];
+    final floating = <OcrWord>[]; // read on a cut line, but its box is on no cut-out
     final lineIdx = <(int, int)>[
       for (var bi = 0; bi < lay.blocks.length; bi++)
         if (lay.blocks[bi] case final ScanParagraph p)
@@ -211,7 +215,7 @@ class OcrReading {
           }
         }
         if (bestW < 0) {
-          unplaced.add(w);
+          floating.add(w);
         } else {
           (map[(bi, li, bestW)] ??= []).add(w);
         }
@@ -257,6 +261,29 @@ class OcrReading {
       }
       (map[(bestLine.$1, bestLine.$2, bestW)] ??= []).add(w);
     }
+    // Across a very wide gap (page number, gap, title) the boxes drift into the
+    // gap. Such a word belongs to the one word-sized cut-out left between its
+    // neighbours, if there is just one.
+    for (final w in floating) {
+      final (bi, li) = lineIdx[w.line!];
+      final clips = (lay.blocks[bi] as ScanParagraph).lines[li].words;
+      final at = words.indexOf(w);
+      var from = -1, to = clips.length;
+      map.forEach((k, ws) {
+        if (k.$1 != bi || k.$2 != li) return;
+        if (words.indexOf(ws.last) < at) from = math.max(from, k.$3);
+        if (words.indexOf(ws.first) > at) to = math.min(to, k.$3);
+      });
+      final free = [
+        for (var k = from + 1; k < to; k++)
+          if (clips[k].x1 - clips[k].x0 >= lay.unit) k
+      ];
+      if (free.length == 1 && _arabicLetter.hasMatch(w.text)) {
+        map[(bi, li, free.single)] = [w];
+      } else {
+        unplaced.add(w);
+      }
+    }
     // inside one cut-out, OCR words keep Tesseract's own reading order: the
     // boxes of doubtful words can be far too wide, so sorting by box would
     // swap words (seen: «مطراً ناعماً» shown as «ناعا مطرا»)
@@ -287,11 +314,31 @@ class OcrReading {
         }
         return;
       }
-      final marks = _endMarks.firstMatch(text)?.group(0)?.length ?? 0;
-      final next = (bi, li, wi + 1);
-      if (marks == 0 || marks == text.length || wi + 1 >= clips.length || map.containsKey(next)) return;
-      final c = clips[wi + 1];
-      if (c.x1 - c.x0 <= (0.3 + 0.35 * marks) * lay.unit) out[next] = at;
+      // the signs after the word: as many pieces as they can fill. After a number
+      // («٨٧.», «(١)،») only the full stop and its like.
+      // «!!» may have been read as a word of its own.
+      final all = [for (final w in read) cleanOcrText(w.text)].join();
+      final tail = (_arabicLetter.hasMatch(all) ? _endSigns : _endMarks).firstMatch(all)?.group(0) ?? '';
+      if (tail.length == all.length) return;
+      var room = tail.isEmpty ? 0.0 : (0.3 + 0.35 * tail.length + (tail.contains('؟') ? 0.25 : 0)) * lay.unit;
+      // a note number, or «؟!» stuck together, is as wide as a short word: only
+      // under the box of its word
+      final box = read.last.line != null ? _narrowed(read.last, words) : null;
+      for (var k = wi + 1; k < clips.length && k <= wi + tail.length && !map.containsKey((bi, li, k)); k++) {
+        final c = clips[k], w = c.x1 - c.x0;
+        if (w > room) break;
+        if (w > 0.9 * lay.unit &&
+            (box == null || 3 * (math.min(box.x1, c.x1) - math.max(box.x0, c.x0)) < w)) {
+          break;
+        }
+        room -= w;
+        out[(bi, li, k)] = at;
+      }
+      // the quotation mark before it
+      if (wi > 0 && !map.containsKey((bi, li, wi - 1)) && _openQuote.hasMatch(cleanOcrText(read.first.text))) {
+        final c = clips[wi - 1];
+        if (c.x1 - c.x0 <= 0.6 * lay.unit) out[(bi, li, wi - 1)] = at;
+      }
     });
     _joinSplit(lay, map, words, out);
     return out;
@@ -322,7 +369,7 @@ void _joinSplit(ScanLayout lay, Map<(int, int, int), List<OcrWord>> map, List<Oc
         if (w.line == null || !_arabicLetter.hasMatch(w.text)) continue;
         final o = OcrReading._narrowed(w, words);
         if (o.x1 - o.x0 > clips[first].x1 - clips[last].x0 + 0.5 * lay.unit) continue;
-        if (2 * (math.min(o.x1, c.x1) - math.max(o.x0, c.x0)) > c.x1 - c.x0) out[piece] = at;
+        if (3 * (math.min(o.x1, c.x1) - math.max(o.x0, c.x0)) > c.x1 - c.x0) out[piece] = at;
       }
     }
   });
@@ -500,6 +547,7 @@ class ScanStore {
 
     final todo = [for (var i = 0; i < lines.length; i++) if (lines[i].words.isNotEmpty) i];
     final read = <int, List<OcrWord>>{};
+    final known = await WordList.load;
     var k = 0;
     // each lane takes the next line that is left
     Future<void> lane(int n) async {
@@ -514,7 +562,7 @@ class ScanStore {
         }
         int stripX(int x) => (x / ocrStretch).round() + dx;
         read[i] = [
-          for (final o in spellHonorifics(voteLine(readings)))
+          for (final o in spellHonorifics(voteLine(readings, known)))
             OcrWord(o.text, o.conf, stripX(o.x0), o.y0 + dy, stripX(o.x1), o.y1 + dy, i)
         ];
       }
@@ -566,31 +614,50 @@ String _unescape(String s) => s
     .replaceAll('&amp;', '&');
 
 final _bidiRe = RegExp('[\u200e\u200f\u202a-\u202e]');
-final _noteRe = RegExp(r'^([.،؛:!؟]*)\)([٠-٩0-9]+)\($');
-final _drawnRe = RegExp(r'^[.،؛:!؟]*\)[٠-٩0-9]+\([^\s٠-٩0-9()]*[\u0621-\u064a]\S*$');
-final _numSignRe = RegExp(r'^([.،؛:!؟]+)([٠-٩0-9]+)$');
+final _letterRe = RegExp('[\u0621-\u064a]');
+final _digitRe = RegExp('[٠-٩0-9]');
 
-/// Tesseract turns a word with Arabic letters into reading order but leaves a
-/// word of digits and signs as it is drawn: ")١(" is the note (١), ":٤٤" is "٤٤:".
-/// In a line it takes for left-to-right even the letters stay as drawn: ".)١(اهدي".
-String fixNumberWord(String t) {
+/// A number with what is printed inside it: ٩٣/٥, ٤٣:٣٠٣.
+final _numberRe = RegExp('[٠-٩0-9]+(?:[:/.,،-][٠-٩0-9]+)*');
+
+String _turned(String s) => String.fromCharCodes(s.runes.toList().reversed);
+
+/// Puts a word with a number into reading order. Tesseract leaves a word of
+/// digits and signs as it is drawn: ")١(" is the note (١), ":٤٤" is "٤٤:",
+/// "]٤٤٠[" is [٤٤٠]. A word with letters it turns round, in a right-to-left
+/// line with the digits too: "حربا(٦٢٠٤)" is «حربا(٤٠٢٦)»; in a line it takes
+/// for left-to-right such a word stays as drawn: ".)١(اهدي", "،٢٠٩ح".
+String fixNumberWord(String t, {bool rtl = true}) {
   t = t.replaceAll(_bidiRe, '');
-  if (_drawnRe.hasMatch(t)) {
-    // the digits of a number are already in order
-    return String.fromCharCodes(t.runes.toList().reversed)
-        .replaceAllMapped(RegExp('[٠-٩0-9]+'), (m) => m[0]!.split('').reversed.join())
-        .replaceAllMapped(RegExp('[«»]'), (m) => m[0] == '«' ? '»' : '«');
+  if (!_digitRe.hasMatch(t)) return t;
+  // all but the numbers changes places
+  String redraw(String s) => _turned(s).replaceAllMapped(_numberRe, (m) => _turned(m[0]!));
+  if (!_letterRe.hasMatch(t)) {
+    final open = t.indexOf(RegExp(r'[(\[]')), close = t.indexOf(RegExp(r'[)\]]'));
+    return open >= 0 && close > open ? t : redraw(t);
   }
-  return t
-      .replaceFirstMapped(_noteRe, (m) => '(${m[2]})${m[1]}')
-      .replaceFirstMapped(_numSignRe, (m) => '${m[2]}${m[1]}');
+  if (rtl) return t.replaceAllMapped(_numberRe, (m) => _turned(m[0]!));
+  if (_letterRe.matchAsPrefix(t) != null) return t;
+  return redraw(t).replaceAllMapped(RegExp('[«»]'), (m) => m[0] == '«' ? '»' : '«');
 }
+
+final _sameMark = RegExp('([\u064b-\u0652\u0670])\\1+');
+final _twoVowels = RegExp('([\u064b-\u0650\u0652])[\u064b-\u0650\u0652]+');
+final _strayMark = RegExp('^[\u064b-\u0652\u0670]+(?=.*[\u0621-\u064a])');
+
+/// Takes out marks no print has: the same one twice («الشّّيح»), two vowels on
+/// one letter, a mark before the first letter of a word.
+String cleanMarks(String t) => t
+    .replaceAllMapped(_sameMark, (m) => m[1]!)
+    .replaceAllMapped(_twoVowels, (m) => m[1]!)
+    .replaceFirst(_strayMark, '');
 
 /// Words of a Tesseract hOCR document with their boxes and confidence.
 List<OcrWord> parseHocrWords(String hocr) {
   final out = <OcrWord>[];
+  final rtl = _rtlRe.hasMatch(hocr);
   for (final m in _wordRe.allMatches(hocr)) {
-    final t = fixNumberWord(_unescape((m.group(2) ?? '').replaceAll(_tagRe, '')).trim());
+    final t = cleanMarks(fixNumberWord(_unescape((m.group(2) ?? '').replaceAll(_tagRe, '')).trim(), rtl: rtl));
     if (t.isEmpty) continue;
     final title = m.group(1) ?? '';
     final b = _bboxRe.firstMatch(title);
@@ -600,6 +667,17 @@ List<OcrWord> parseHocrWords(String hocr) {
         int.parse(b.group(3)!), int.parse(b.group(4)!)));
   }
   // a line taken for left-to-right comes in the order it is drawn
-  if (!_rtlRe.hasMatch(hocr)) out.sort((a, b) => (b.x0 + b.x1).compareTo(a.x0 + a.x1));
+  int rightFirst(OcrWord a, OcrWord b) => (b.x0 + b.x1).compareTo(a.x0 + a.x1);
+  if (!rtl) return out..sort(rightFirst);
+  // numbers next to each other come from left to right even in a right-to-left line: «[٤٤٠] ٤٥-»
+  bool number(OcrWord w) => _digitRe.hasMatch(w.text) && !_letterRe.hasMatch(w.text);
+  for (var i = 0; i < out.length; i++) {
+    var j = i;
+    while (j < out.length && number(out[j])) {
+      j++;
+    }
+    if (j - i > 1) out.setRange(i, j, out.sublist(i, j)..sort(rightFirst));
+    if (j > i) i = j;
+  }
   return out;
 }

@@ -20,6 +20,11 @@ final _sign = RegExp(r'[©_+#<>*]');
 // against another sign, so the first reading is kept.
 final _double = RegExp(r'(?=[©_+#<>]*[©#])([©_+#<>])[©_+#<>]+');
 final _prophet = RegExp(r'(^|\s)(النبي|الرسول)\s*©');
+// «عليها السلام» is drawn almost like «عليهما السلام», and the model has one
+// stand-in for both. A woman named alone before it settles which one it is;
+// joined to another name («علي وفاطمة») it stays the sign of two.
+final _woman = RegExp(r'(^|\s)[«(]?(فاطمة|الزهراء|زينب|خديجة|مريم|البتول|الحوراء|العقيلة|آسية|سكينة)[»)]?\s*[_©]');
+final _joined = RegExp(r'(^|\s)و(فاطمة|زينب|خديجة|مريم|آسية|سكينة)(\s+(الزهراء|البتول|الحوراء|الكبرى))?\s*[_©]');
 final _letter = RegExp('[\u0621-\u064a]');
 final _foreign = RegExp('[A-Za-z0-9٠-٩][©_+#<>*]|[©_+#<>*][A-Za-z0-9٠-٩]');
 
@@ -49,7 +54,7 @@ List<OcrWord> spellHonorifics(List<OcrWord> line) {
       if (!sign(i) || sign(i - 1) || sign(i + 1) || _sign.allMatches(line[i].text).length > 1 || _foreign.hasMatch(line[i].text))
         line[i]
       else
-        _as(line[i], _spell(line[i].text))
+        _as(line[i], _spell(line[i].text, woman: _afterWoman(line, i)))
   ];
 }
 
@@ -57,8 +62,13 @@ OcrWord _as(OcrWord w, String text) => OcrWord(text, w.conf, w.x0, w.y0, w.x1, w
 
 String _bare(String t) => t.replaceAll(RegExp('[\u064b-\u0652\u0670]'), '');
 
-String _spell(String t) => t
-    .replaceAllMapped(_sign, (m) => ' ${honorifics[m[0]]!} ')
+bool _afterWoman(List<OcrWord> line, int i) {
+  final t = _bare([for (var j = i < 2 ? 0 : i - 2; j <= i; j++) line[j].text].join(' '));
+  return _woman.hasMatch(t) && !_joined.hasMatch(t);
+}
+
+String _spell(String t, {bool woman = false}) => t
+    .replaceAllMapped(_sign, (m) => ' ${woman && '_©'.contains(m[0]!) ? 'عليها السلام' : honorifics[m[0]]!} ')
     .replaceAllMapped(RegExp(r'\s+([.،؛:!؟»)\]])'), (m) => m[1]!)
     .replaceAllMapped(RegExp(r'([(«\[])\s+'), (m) => m[1]!)
     .trim();
