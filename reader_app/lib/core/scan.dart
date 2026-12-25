@@ -12,9 +12,9 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
-import 'package:tesseract_ocr/ocr_engine_config.dart';
-import 'package:tesseract_ocr/tesseract_ocr.dart';
 
+import 'ocr_engine.dart';
+import 'ocr_vote.dart';
 import '../widgets/page_image.dart';
 import 'pdfar.dart';
 
@@ -24,10 +24,14 @@ const int _pad = 2; // must match scan.rs
 
 /// Our own Arabic model: Tesseract's, trained further on book print. The stock
 /// one has no «،», no «ىٰ» and only the digits ٠ ١, so it could never read them.
-const String ocrModel = 'kutub';
+///
+/// Three stages of its training read every line and the words are voted on
+/// ([voteLine]). The third is only asked where the first two differ (about one
+/// line in five).
+const List<String> ocrModels = ['kutub', 'kutub2', 'kutub3'];
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 4;
+const int ocrVersion = 5;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the
@@ -292,6 +296,11 @@ class OcrReading {
   }
 }
 
+/// The reading of a page was given up: nobody waits for it any more.
+class OcrAbandoned implements Exception {
+  const OcrAbandoned();
+}
+
 class ScanPage {
   final ScanLayout layout;
   final ui.Image strip;
@@ -336,8 +345,13 @@ class ScanStore {
 
   /// Cut-outs of a page (1-based), from cache or computed now.
   Future<ScanPage> page(int pageNumber) {
-    final f = _pages[pageNumber];
-    if (f != null) return f;
+    final f = _pages.remove(pageNumber);
+    if (f != null) return _pages[pageNumber] = f; // now the latest
+    // a picture is some 20 MB: the pages left behind are let go (a page still
+    // on the screen keeps its own hold on it)
+    while (_pages.length >= 6) {
+      _pages.remove(_pages.keys.first);
+    }
     final fut = _loadOrCut(pageNumber);
     _pages[pageNumber] = fut;
     fut.then((_) {}, onError: (_) => _pages.remove(pageNumber)); // allow retry
@@ -383,8 +397,22 @@ class ScanStore {
     await tmpJson.rename(_json(pageNumber));
   }
 
-  /// OCR of a page, tied to its cut-outs.
-  Future<OcrReading> ocr(int pageNumber) {
+  /// Who still waits for the reading of a page.
+  final Map<int, List<bool Function()>> _wanted = {};
+
+  /// Gives up a page nobody waits for any more, so that the page the reader
+  /// jumped to is not read after all those passed on the way.
+  void _checkWanted(int pageNumber) {
+    if (_wanted[pageNumber]?.any((w) => w()) ?? false) return;
+    _ocr.remove(pageNumber); // asked for again, it starts anew
+    _wanted.remove(pageNumber);
+    throw const OcrAbandoned();
+  }
+
+  /// OCR of a page, tied to its cut-outs. It stops with [OcrAbandoned] once
+  /// [wanted] is false for everyone who asked for the page.
+  Future<OcrReading> ocr(int pageNumber, {bool Function()? wanted}) {
+    (_wanted[pageNumber] ??= []).add(wanted ?? () => true);
     final f = _ocr[pageNumber];
     if (f != null) return f;
     final fut = () async {
@@ -397,7 +425,11 @@ class ScanStore {
       return OcrReading.tie(sp.layout, words);
     }();
     _ocr[pageNumber] = fut;
-    fut.then((_) {}, onError: (_) => _ocr.remove(pageNumber));
+    fut.then((_) => _wanted.remove(pageNumber), onError: (e) {
+      if (e is OcrAbandoned) return; // already forgotten, maybe asked for anew
+      _ocr.remove(pageNumber);
+      _wanted.remove(pageNumber);
+    });
     return fut;
   }
 
@@ -407,48 +439,64 @@ class ScanStore {
   /// construction. The crop and its margin match what the model was trained on
   /// (ocr_training/).
   Future<void> _runOcr(int pageNumber) async {
+    _checkWanted(pageNumber);
     await Directory(bookDir).create(recursive: true);
     final sp = await page(pageNumber);
     final lay = sp.layout;
     final lines = [for (final b in lay.blocks) if (b is ScanParagraph) ...b.lines];
-    final words = <OcrWord>[];
     final pad = (0.25 * lay.unit).round().clamp(6, 100);
-    final tmp = File('$bookDir/ocr-input.png');
-    try {
-      for (var i = 0; i < lines.length; i++) {
-        final l = lines[i];
-        if (l.words.isEmpty) continue;
-        final left = l.words.map((w) => w.x0).reduce(math.min);
-        final right = l.words.map((w) => w.x1).reduce(math.max);
-        // the same height around the baseline for every line, so that a lone
-        // digit is not blown up to the size of a whole line
-        final above = math.max(l.baseline, (1.65 * lay.unit).round());
-        final below = math.max(l.sh - l.baseline, (0.9 * lay.unit).round());
-        final top = pad + above - l.baseline; // where the strip row starts in the image
-        await tmp.writeAsBytes(
-            await _linePng(sp.strip, ui.Rect.fromLTWH(left.toDouble(), l.sy.toDouble(), (right - left).toDouble(), l.sh.toDouble()),
-                ui.Offset(pad.toDouble(), top.toDouble()), right - left + 2 * pad, above + below + 2 * pad),
-            flush: true);
-        int stripX(int x) => (x / ocrStretch).round() - pad + left;
-        final hocr = await TesseractOcr.extractHocr(
-          tmp.path,
-          config: const OCRConfig(
-            language: ocrModel,
-            engine: OCREngine.tesseract,
-            options: {'tessedit_pageseg_mode': '13'}, // the image is one text line
-          ),
-        );
-        for (final o in parseHocrWords(hocr)) {
-          words.add(OcrWord(o.text, o.conf, stripX(o.x0), o.y0 - top + l.sy, stripX(o.x1), o.y1 - top + l.sy, i));
+    // the picture of a line, and where its corner lies in the strip
+    Future<(File, int, int)> picture(int i) async {
+      final l = lines[i];
+      final left = l.words.map((w) => w.x0).reduce(math.min);
+      final right = l.words.map((w) => w.x1).reduce(math.max);
+      // the same height around the baseline for every line, so that a lone
+      // digit is not blown up to the size of a whole line
+      final above = math.max(l.baseline, (1.65 * lay.unit).round());
+      final below = math.max(l.sh - l.baseline, (0.9 * lay.unit).round());
+      final top = pad + above - l.baseline; // where the strip row starts in the image
+      final file = File('$bookDir/ocr-input$i.png');
+      await file.writeAsBytes(
+          await _linePng(sp.strip, ui.Rect.fromLTWH(left.toDouble(), l.sy.toDouble(), (right - left).toDouble(), l.sh.toDouble()),
+              ui.Offset(pad.toDouble(), top.toDouble()), right - left + 2 * pad, above + below + 2 * pad));
+      return (file, left - pad, l.sy - top);
+    }
+
+    final todo = [for (var i = 0; i < lines.length; i++) if (lines[i].words.isNotEmpty) i];
+    final read = <int, List<OcrWord>>{};
+    var k = 0;
+    // each lane takes the next line that is left
+    Future<void> lane(int n) async {
+      while (k < todo.length) {
+        _checkWanted(pageNumber);
+        final i = todo[k++];
+        final (tmp, dx, dy) = await picture(i);
+        final readings = <List<OcrWord>>[];
+        for (final model in ocrModels) {
+          if (readings.length == 2 && sameReading(readings[0], readings[1])) break;
+          readings.add(parseHocrWords(await OcrEngine.read(n, model, tmp.path)));
         }
+        int stripX(int x) => (x / ocrStretch).round() + dx;
+        read[i] = [
+          for (final o in voteLine(readings))
+            OcrWord(o.text, o.conf, stripX(o.x0), o.y0 + dy, stripX(o.x1), o.y1 + dy, i)
+        ];
       }
+    }
+
+    try {
+      await Future.wait([for (var n = 0; n < OcrEngine.lanes; n++) lane(n)]);
+      final words = [for (final i in todo) ...read[i]!];
       final out = File('${_ocrFile(pageNumber)}.tmp');
       await out.writeAsString(jsonEncode([for (final w in words) w.toJson()]));
       await out.rename(_ocrFile(pageNumber));
     } on PlatformException catch (e) {
       throw StateError('OCR: ${e.message}');
     } finally {
-      if (await tmp.exists()) await tmp.delete();
+      await for (final f in Directory(bookDir).list()) {
+        if (f is File && f.uri.pathSegments.last.startsWith('ocr-input')) await f.delete();
+      }
+      OcrEngine.restWhenIdle();
     }
   }
 
@@ -470,6 +518,7 @@ class ScanStore {
 final _wordRe = RegExp(r'''<span\s+class=['"]ocrx_word['"][^>]*?title=['"]([^'"]*)['"][^>]*>(.*?)</span>''', dotAll: true);
 final _bboxRe = RegExp(r'bbox\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)');
 final _wconfRe = RegExp(r'x_wconf\s+(\d+)');
+final _rtlRe = RegExp(r'''<p\s+class=['"]ocr_par['"][^>]*dir=['"]rtl['"]''');
 final _tagRe = RegExp(r'<[^>]+>');
 
 String _unescape(String s) => s
@@ -514,5 +563,7 @@ List<OcrWord> parseHocrWords(String hocr) {
     out.add(OcrWord(t, c == null ? 0 : int.parse(c.group(1)!), int.parse(b.group(1)!), int.parse(b.group(2)!),
         int.parse(b.group(3)!), int.parse(b.group(4)!)));
   }
+  // a line taken for left-to-right comes in the order it is drawn
+  if (!_rtlRe.hasMatch(hocr)) out.sort((a, b) => (b.x0 + b.x1).compareTo(a.x0 + a.x1));
   return out;
 }

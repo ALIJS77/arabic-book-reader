@@ -7,6 +7,7 @@ H={}
 if os.path.exists(f'{NB}/hand.txt'):
     for l in open(f'{NB}/hand.txt',encoding='utf8'):
         if l.strip(): k,t=l.rstrip('\n').split(' ',1); b,n,i=k.split(':'); H[b,int(n),int(i)]=t.strip()
+HD=json.load(open(f'{NB}/heads.json',encoding='utf8')) if os.path.exists(f'{NB}/heads.json') else {}
 from collections import Counter
 HAR='\u064b-\u0652\u0670'; bare=lambda w:re.sub(f'[{HAR}]','',w); C=Counter(re.findall('[\u0621-\u064a]+',bare(open(NB+'/../corp/tash2.txt',encoding='utf8').read())))
 PF=Counter()
@@ -30,7 +31,13 @@ for b in books:
         if r['n'] in TEST[b]: continue
         if k in H:
             if H[k]!='-': U.append((k,H[k],8 if b=='nah' else 5))
+        elif '%s:%d:%d'%k in HD: U.append((k,HD['%s:%d:%d'%k],{'hik':3,'nah':2}.get(b,1)))
         elif len(set(r['r']))==1 and good(r['r'][0],b): U.append((k,r['r'][0],2 if len(re.findall(f'[{HAR}]',r['r'][0]))>.5*len(re.findall('[\u0621-\u064a]',r['r'][0])) else 1))
+# plain lines the models already read alike teach little more: a share of them is enough
+MAX={'huq':3000,'tuh':3000,'nah':4500}; q=random.Random(9)
+for b,m in MAX.items():
+    e=[u for u in U if u[0][0]==b and u[2]==1 and '%s:%d:%d'%u[0] not in HD]
+    if len(e)>m: drop={u[0] for u in q.sample(e,len(e)-m)}; U=[u for u in U if u[0] not in drop]
 if 'dry' in sys.argv:
     print(Counter((k[0],c) for k,_,c in U)); random.shuffle(U); 
     for k,t in [(k,t) for k,t,c in U if c==1][:40]: print(*k,t)

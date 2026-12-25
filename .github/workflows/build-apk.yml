@@ -78,8 +78,8 @@ jobs:
       - name: Number this build
         run: echo "BUILD=$(( ${{ github.run_number }} + 3 ))" >> "$GITHUB_ENV"
 
-      - name: Check the OCR model is in the repository
-        run: test "$(stat -c %s assets/tessdata/kutub.traineddata)" -gt 1000000
+      - name: Check the OCR models are in the repository
+        run: for m in kutub kutub2 kutub3; do test "$(stat -c %s assets/tessdata/$m.traineddata)" -gt 1000000 || exit 1; done
 
       - name: Use a fixed signing key (so new versions install over old ones)
         run: |

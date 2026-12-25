@@ -9,4 +9,4 @@ reader_app/.flutter-plugins*
 reader_app/pubspec.lock
 reader_app/.metadata
 *.traineddata
-!reader_app/assets/tessdata/kutub.traineddata
+!reader_app/assets/tessdata/kutub*.traineddata

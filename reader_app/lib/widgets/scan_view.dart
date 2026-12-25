@@ -58,6 +58,7 @@ class _ScanPageViewState extends State<ScanPageView> {
     if (old.pageNumber != widget.pageNumber || old.store != widget.store) {
       _page = null;
       _ocr = null;
+      _ocrRunning = false;
       _error = null;
       _load();
     } else if (widget.ocrMode && !old.ocrMode) {
@@ -90,13 +91,13 @@ class _ScanPageViewState extends State<ScanPageView> {
       _ocrError = null;
     });
     try {
-      final r = await widget.store.ocr(n);
+      final r = await widget.store.ocr(n, wanted: () => mounted && widget.pageNumber == n);
       if (!mounted || widget.pageNumber != n) return;
       setState(() => _ocr = r);
     } catch (e) {
-      if (mounted) setState(() => _ocrError = '$e');
+      if (mounted && widget.pageNumber == n) setState(() => _ocrError = '$e');
     } finally {
-      if (mounted) setState(() => _ocrRunning = false);
+      if (mounted && widget.pageNumber == n) setState(() => _ocrRunning = false);
     }
   }
 
