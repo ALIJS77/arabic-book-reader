@@ -354,7 +354,9 @@ class ScanStore {
     }
     final fut = _loadOrCut(pageNumber);
     _pages[pageNumber] = fut;
-    fut.then((_) {}, onError: (_) => _pages.remove(pageNumber)); // allow retry
+    fut.then<void>((_) {}, onError: (Object _) {
+      _pages.remove(pageNumber);
+    }); // allow retry
     return fut;
   }
 
@@ -425,7 +427,9 @@ class ScanStore {
       return OcrReading.tie(sp.layout, words);
     }();
     _ocr[pageNumber] = fut;
-    fut.then((_) => _wanted.remove(pageNumber), onError: (e) {
+    fut.then<void>((_) {
+      _wanted.remove(pageNumber);
+    }, onError: (Object e) {
       if (e is OcrAbandoned) return; // already forgotten, maybe asked for anew
       _ocr.remove(pageNumber);
       _wanted.remove(pageNumber);
