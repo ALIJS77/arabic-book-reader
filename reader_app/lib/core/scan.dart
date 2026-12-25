@@ -14,6 +14,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
 
 import 'ocr_engine.dart';
+import 'honorifics.dart';
 import 'ocr_vote.dart';
 import '../widgets/page_image.dart';
 import 'pdfar.dart';
@@ -31,7 +32,7 @@ const int _pad = 2; // must match scan.rs
 const List<String> ocrModels = ['kutub', 'kutub2', 'kutub3'];
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 5;
+const int ocrVersion = 7;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the
@@ -292,8 +293,39 @@ class OcrReading {
       final c = clips[wi + 1];
       if (c.x1 - c.x0 <= (0.3 + 0.35 * marks) * lay.unit) out[next] = at;
     });
+    _joinSplit(lay, map, words, out);
     return out;
   }
+}
+
+/// A word cut in two («كا|لإبل») and read whole: the part that was not read
+/// itself stands closer than two words ever do, and under the box of the word.
+/// A box that goes beyond the pieces standing that close is not trusted.
+void _joinSplit(ScanLayout lay, Map<(int, int, int), List<OcrWord>> map, List<OcrWord> words,
+    Map<(int, int, int), (int, int, int)> out) {
+  map.forEach((at, read) {
+    final (bi, li, wi) = at;
+    final clips = (lay.blocks[bi] as ScanParagraph).lines[li].words;
+    bool close(int right) => clips[right].x0 - clips[right + 1].x1 < 0.3 * lay.unit;
+    var first = wi, last = wi;
+    while (first > 0 && close(first - 1)) {
+      first--;
+    }
+    while (last + 1 < clips.length && close(last)) {
+      last++;
+    }
+    for (final k in [wi - 1, wi + 1]) {
+      final piece = (bi, li, k);
+      if (k < first || k > last || map.containsKey(piece) || out.containsKey(piece)) continue;
+      final c = clips[k];
+      for (final w in read) {
+        if (w.line == null || !_arabicLetter.hasMatch(w.text)) continue;
+        final o = OcrReading._narrowed(w, words);
+        if (o.x1 - o.x0 > clips[first].x1 - clips[last].x0 + 0.5 * lay.unit) continue;
+        if (2 * (math.min(o.x1, c.x1) - math.max(o.x0, c.x0)) > c.x1 - c.x0) out[piece] = at;
+      }
+    }
+  });
 }
 
 /// The reading of a page was given up: nobody waits for it any more.
@@ -482,7 +514,7 @@ class ScanStore {
         }
         int stripX(int x) => (x / ocrStretch).round() + dx;
         read[i] = [
-          for (final o in voteLine(readings))
+          for (final o in spellHonorifics(voteLine(readings)))
             OcrWord(o.text, o.conf, stripX(o.x0), o.y0 + dy, stripX(o.x1), o.y1 + dy, i)
         ];
       }

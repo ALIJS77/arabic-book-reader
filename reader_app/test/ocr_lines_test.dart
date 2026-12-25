@@ -38,6 +38,28 @@ void main() {
     expect(r.unplaced, isEmpty);
   });
 
+  test('a word cut in two and read whole is not shown twice', () {
+    ScanLayout lay(List<List<int>> clips) => ScanLayout.fromJson({
+          'page_w': 1700, 'page_h': 2400, 'unit': 26.0, 'strip_w': 1400, 'strip_h': 100, 'complex': false,
+          'blocks': [
+            {'kind': 'paragraph', 'centered': false, 'lines': [
+              {'sy': 0, 'sh': 70, 'baseline': 50, 'page_box': [100, 900, 1500, 970],
+                'words': [for (final c in clips) {'x0': c[0], 'x1': c[1]}]},
+            ]},
+          ],
+        });
+    const after = OcrWord('الْهِيمِ', 95, 548, 10, 638, 60, 0);
+    // «كا» and «لإبل», a gap of 5
+    final split = OcrReading.tie(lay([[734, 774], [656, 729], [551, 640]]), const [OcrWord('كَالإِبِلِ', 95, 651, 10, 765, 60, 0), after]);
+    expect(split.joined, {(0, 0, 0): (0, 0, 1)});
+    // a word of its own that was not read stays visible
+    final apart = OcrReading.tie(lay([[745, 785], [656, 729], [551, 640]]), const [OcrWord('لإبل', 95, 651, 10, 770, 60, 0), after]);
+    expect(apart.joined, isEmpty);
+    // so does one beside a word whose box cannot be trusted
+    final wide = OcrReading.tie(lay([[106, 169], [0, 99]]), const [OcrWord('البلاغة', 95, 2, 10, 339, 60, 0)]);
+    expect(wide.joined, isEmpty);
+  });
+
   test('a full stop or digit cut apart is not shown twice', () {
     ScanLayout lay(List<List<int>> clips) => ScanLayout.fromJson({
           'page_w': 1700, 'page_h': 2400, 'unit': 42.0, 'strip_w': 600, 'strip_h': 100, 'complex': false,

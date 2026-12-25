@@ -50,7 +50,7 @@ def vote(T):
 def score(ks):
     w=Counter()
     for i,(g,_,t) in enumerate(L):
-        r=vote([R[k][i] for k in ks]); f=n1 if g=='first' else nf; w[g]+=diff(f(t),f(r))[0]
+        r=vote([R[k][i] for k in ks]); f=(lambda s:n1(re.sub('[©_+#<>*]',lambda m:f' {SG[m[0]]} ',s))) if g=='first' else nf; w[g]+=diff(f(t),f(r))[0]
     return w['first'],w['gt'],w['gt2'],sum(w.values())
 if __name__=='__main__':
     for k in K: print(k,score([k]))
