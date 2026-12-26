@@ -33,7 +33,7 @@ const int _pad = 2; // must match scan.rs
 const List<String> ocrModels = ['kutub', 'kutub2', 'kutub3'];
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 10;
+const int ocrVersion = 13;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the
@@ -48,12 +48,14 @@ class ScanWord {
 
 class ScanLine {
   final int sy, sh, baseline;
+  final double? size; // letter height, less than the page's in small print
   final List<ScanWord> words; // reading order (right to left)
   final List<int> pageBox; // x0 y0 x1 y1 on the rendered page
   ScanLine.fromJson(Map<String, dynamic> j)
       : sy = j['sy'] as int,
         sh = j['sh'] as int,
         baseline = j['baseline'] as int,
+        size = (j['size'] as num?)?.toDouble(),
         words = [for (final w in j['words'] as List) ScanWord((w as Map)['x0'] as int, w['x1'] as int)],
         pageBox = [for (final v in j['page_box'] as List) v as int];
 
@@ -527,16 +529,19 @@ class ScanStore {
     final sp = await page(pageNumber);
     final lay = sp.layout;
     final lines = [for (final b in lay.blocks) if (b is ScanParagraph) ...b.lines];
-    final pad = (0.25 * lay.unit).round().clamp(6, 100);
     // the picture of a line, and where its corner lies in the strip
     Future<(File, int, int)> picture(int i) async {
       final l = lines[i];
+      // small print (a footnote) in a picture of its own size: in one made for
+      // the page's letters it comes out too small to read
+      final unit = l.size ?? lay.unit;
+      final pad = (0.25 * unit).round().clamp(unit < lay.unit ? 4 : 6, 100);
       final left = l.words.map((w) => w.x0).reduce(math.min);
       final right = l.words.map((w) => w.x1).reduce(math.max);
       // the same height around the baseline for every line, so that a lone
       // digit is not blown up to the size of a whole line
-      final above = math.max(l.baseline, (1.65 * lay.unit).round());
-      final below = math.max(l.sh - l.baseline, (0.9 * lay.unit).round());
+      final above = math.max(l.baseline, (1.65 * unit).round());
+      final below = math.max(l.sh - l.baseline, (0.9 * unit).round());
       final top = pad + above - l.baseline; // where the strip row starts in the image
       final file = File('$bookDir/ocr-input$i.png');
       await file.writeAsBytes(
@@ -615,6 +620,10 @@ String _unescape(String s) => s
 
 final _bidiRe = RegExp('[\u200e\u200f\u202a-\u202e]');
 final _letterRe = RegExp('[\u0621-\u064a]');
+
+/// The model has no ٪ and writes ژ for it, a letter these books do not use
+/// (ocr_training/synthp.py).
+const _percent = 'ژ';
 final _digitRe = RegExp('[٠-٩0-9]');
 
 /// A number with what is printed inside it: ٩٣/٥, ٤٣:٣٠٣.
@@ -629,12 +638,16 @@ String _turned(String s) => String.fromCharCodes(s.runes.toList().reversed);
 /// for left-to-right such a word stays as drawn: ".)١(اهدي", "،٢٠٩ح".
 String fixNumberWord(String t, {bool rtl = true}) {
   t = t.replaceAll(_bidiRe, '');
-  if (!_digitRe.hasMatch(t)) return t;
+  if (!_digitRe.hasMatch(t)) return _letterRe.hasMatch(t) ? t : t.replaceAll(_percent, '٪');
   // all but the numbers changes places
   String redraw(String s) => _turned(s).replaceAllMapped(_numberRe, (m) => _turned(m[0]!));
+  // Tesseract takes the ژ for a letter: only the digits are turned
+  if (rtl && t.contains(_percent) && !_letterRe.hasMatch(t)) {
+    return t.replaceAllMapped(_numberRe, (m) => _turned(m[0]!)).replaceAll(_percent, '٪');
+  }
   if (!_letterRe.hasMatch(t)) {
     final open = t.indexOf(RegExp(r'[(\[]')), close = t.indexOf(RegExp(r'[)\]]'));
-    return open >= 0 && close > open ? t : redraw(t);
+    return (open >= 0 && close > open ? t : redraw(t)).replaceAll(_percent, '٪');
   }
   if (rtl) return t.replaceAllMapped(_numberRe, (m) => _turned(m[0]!));
   if (_letterRe.matchAsPrefix(t) != null) return t;

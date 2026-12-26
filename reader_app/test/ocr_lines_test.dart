@@ -154,6 +154,13 @@ void main() {
     expect(fixNumberWord('-٤٥'), '٤٥-');
     expect(fixNumberWord('.٣٠٣:٤٣'), '٣٠٣:٤٣.');
     // digits stuck to letters come turned round, in a left-to-right line all does
+    // ژ stands for the percent sign
+    expect(fixNumberWord('٠٠١ژ'), '١٠٠٪');
+    expect(fixNumberWord('(٢٩ژ).'), '(٩٢٪).');
+    expect(fixNumberWord('ژ'), '٪');
+    expect(fixNumberWord('ژ)'), '٪)');
+    expect(fixNumberWord('ژ٣٢', rtl: false), '٣٢٪'); // as drawn
+    expect(fixNumberWord('بيژن'), 'بيژن');
     expect(fixNumberWord('حَرْباً(٦٢٠٤)'), 'حَرْباً(٤٠٢٦)');
     expect(fixNumberWord('الطاهرة:٢١١/٢'), 'الطاهرة:٢/١١٢');
     expect(fixNumberWord('،٢٠٩ح', rtl: false), 'ح٢٠٩،');

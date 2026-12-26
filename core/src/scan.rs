@@ -51,6 +51,8 @@ pub struct LineOut {
     pub sh: u32,
     /// baseline, from the top of the row
     pub baseline: u32,
+    /// letter height of this line: the page's `unit`, or less in small print
+    pub size: f32,
     /// words right-to-left (reading order); x in strip coordinates
     pub words: Vec<WordBox>,
     /// original page position (for "show me where this is")
@@ -193,6 +195,113 @@ fn components(g: &Gray, thr: u8) -> (Vec<Comp>, Vec<u32>) {
     (comps, labels)
 }
 
+/// A long thin printed rule: how far it runs, column by column (top, bottom), or
+/// None. Letters may stand on it and touch it; then it has to be longer, as a
+/// stretched word is a thin stroke with letters on it too.
+fn rule_trace(labels: &[u32], gw: usize, k: usize, c: &Comp, unit: f32) -> Option<Vec<(i32, i32)>> {
+    if (c.w() as f32) < 6.0 * unit || c.h() as f32 > 2.0 * unit + 0.05 * c.w() as f32 {
+        return None;
+    }
+    let id = k as u32 + 1;
+    let thin = (0.25 * unit).max(3.0) as i32;
+    // columns with one short stroke in them
+    let mut at: Vec<Option<(i32, i32)>> = (c.x0..c.x1)
+        .map(|x| {
+            let mut ys = (c.y0..c.y1).filter(|&y| labels[y as usize * gw + x as usize] == id);
+            let first = ys.next()?;
+            let (last, count) = ys.fold((first, 1), |(_, n), y| (y, n + 1));
+            (last - first + 1 <= thin && count == last - first + 1).then_some((first, last + 1))
+        })
+        .collect();
+    let clean = at.iter().flatten().count();
+    if (clean as f32) < if c.w() as f32 > 10.0 * unit { 0.75 } else { 0.98 } * at.len() as f32 {
+        return None;
+    }
+    // straight: no column far from the middle of its half
+    let mids = |v: &[Option<(i32, i32)>]| median(&mut v.iter().flatten().map(|r| (r.0 + r.1) as f32 / 2.0).collect::<Vec<_>>());
+    let (l, r) = (mids(&at[..at.len() / 2]), mids(&at[at.len() / 2..]));
+    let n = at.len() as f32;
+    if (l - r).abs() > 0.04 * n {
+        return None;
+    }
+    let near = 0.2 * unit + 1.0;
+    for (i, a) in at.iter_mut().enumerate() {
+        let want = l + (r - l) * (i as f32 / n - 0.25) * 2.0;
+        if a.is_some_and(|q| ((q.0 + q.1) as f32 / 2.0 - want).abs() > near) {
+            *a = None;
+        }
+    }
+    if (at.iter().flatten().count() as f32) < 0.75 * n {
+        return None;
+    }
+    // under the letters it runs on as beside them
+    let known: Vec<usize> = (0..at.len()).filter(|&i| at[i].is_some()).collect();
+    Some(
+        (0..at.len())
+            .map(|i| {
+                at[i].unwrap_or_else(|| {
+                    let j = known.partition_point(|&q| q < i);
+                    let (a, b) = (known[j.saturating_sub(1)], known[j.min(known.len() - 1)]);
+                    let (p, q) = (at[a].unwrap(), at[b].unwrap());
+                    (p.0.min(q.0), p.1.max(q.1))
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Takes the letters off a rule they touch: they become pieces of their own.
+fn lift_off_rule(comps: &mut Vec<Comp>, labels: &mut [u32], gw: usize, k: usize, trace: &[(i32, i32)], unit: f32) {
+    let c = comps[k];
+    let id = k as u32 + 1;
+    let mut open: Option<usize> = None;
+    let (mut gap, mut rule) = (0, Comp { x0: c.x0, y0: i32::MAX, x1: c.x1, y1: 0, area: 0 });
+    let first_new = comps.len();
+    for (i, &(top, end)) in trace.iter().enumerate() {
+        let x = c.x0 + i as i32;
+        let mut any = false;
+        // what sticks out by a pixel is the rough edge of the rule
+        let out: Vec<i32> = (c.y0..c.y1).filter(|&y| (y < top - 1 || y > end) && labels[y as usize * gw + x as usize] == id).collect();
+        for y in out {
+            let n = *open.get_or_insert_with(|| {
+                comps.push(Comp { x0: x, y0: y, x1: x + 1, y1: y + 1, area: 0 });
+                comps.len() - 1
+            });
+            let q = &mut comps[n];
+            (q.x1, q.y0, q.y1, q.area) = (x + 1, q.y0.min(y), q.y1.max(y + 1), q.area + 1);
+            labels[y as usize * gw + x as usize] = n as u32 + 1;
+            any = true;
+        }
+        gap = if any { 0 } else { gap + 1 };
+        if gap > 1 {
+            open = None;
+        }
+        for y in c.y0..c.y1 {
+            if labels[y as usize * gw + x as usize] == id {
+                (rule.y0, rule.y1, rule.area) = (rule.y0.min(y), rule.y1.max(y + 1), rule.area + 1);
+            }
+        }
+    }
+    comps[k] = rule;
+    // specks go back to the rule
+    for n in first_new..comps.len() {
+        let q = comps[n];
+        if q.area > 0 && ((q.h() as f32) < 0.2 * unit || (q.area as f32) < 0.02 * unit * unit) {
+            for y in q.y0..q.y1 {
+                for x in q.x0..q.x1 {
+                    let l = &mut labels[y as usize * gw + x as usize];
+                    if *l == n as u32 + 1 {
+                        *l = id;
+                    }
+                }
+            }
+            let r = &mut comps[k];
+            (r.y0, r.y1, r.area) = (r.y0.min(q.y0), r.y1.max(q.y1), r.area + q.area);
+            comps[n] = Comp { x0: q.x0, y0: q.y0, x1: q.x0, y1: q.y0, area: 0 };
+        }
+    }
+}
+
 fn median(v: &mut [f32]) -> f32 {
     if v.is_empty() {
         return 0.0;
@@ -316,7 +425,7 @@ fn tints(comps: &[Comp], pw: i32, ph: i32) -> Vec<Comp> {
 /// Analyse a page; returns the layout and the strip image (grayscale, w*h).
 pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
     let thr = otsu(g.px).min(200).max(60);
-    let (comps, labels) = components(g, thr);
+    let (mut comps, mut labels) = components(g, thr);
     let (pw, ph) = (g.w as i32, g.h as i32);
     let n = comps.len();
     let mut dropped = 0u32;
@@ -356,6 +465,31 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
     if tall > 1.15 * unit && tall < 1.75 * unit {
         unit = tall;
     }
+
+    // printed rules: a page number that stands on one, or a footnote under one,
+    // is read without it
+    let mut rules: Vec<usize> = Vec::new();
+    for k in 0..n {
+        if role[k] != 0 {
+            continue;
+        }
+        let c = comps[k];
+        let Some(trace) = rule_trace(&labels, g.w, k, &c, unit) else { continue };
+        // a blank to write on or a dash stands beside letters, in their line
+        let y = (c.y0 + c.y1) / 2;
+        let beside = comps[..n].iter().enumerate().any(|(o, q)| {
+            o != k && role[o] == 0 && q.h() as f32 > 0.5 * unit && (q.w() as f32) < 6.0 * unit && q.y0 < y && q.y1 as f32 > y as f32 - 0.2 * unit
+                && (q.x0 >= c.x1 && ((q.x0 - c.x1) as f32) < 3.0 * unit || q.x1 <= c.x0 && ((c.x0 - q.x1) as f32) < 3.0 * unit)
+        });
+        if beside {
+            continue;
+        }
+        lift_off_rule(&mut comps, &mut labels, g.w, k, &trace, unit);
+        rules.push(k);
+    }
+    role.extend(comps[n..].iter().map(|c| if c.area == 0 { 1 } else { 0 }));
+    owner.resize(comps.len(), usize::MAX);
+    let n = comps.len();
 
     // a grain of dirt: much smaller than any printed dot and with no print near
     // it. On a text line it became a "word" of its own at the empty end
@@ -434,6 +568,28 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
                 .position(|f| c.x0 >= f.x0 && c.x1 <= f.x1 && c.y0 >= f.y0 && c.y1 <= f.y1)
                 .unwrap_or(0);
         }
+    }
+    // the rules left over are figures, those of one double or triple rule together
+    let mut own_rules: Vec<(Comp, Vec<usize>)> = Vec::new();
+    for k in rules {
+        if role[k] != 0 {
+            continue;
+        }
+        let c = comps[k];
+        match own_rules.iter_mut().find(|(r, _)| rect_dist(r, &c) < 0.6 * unit) {
+            Some((r, v)) => {
+                *r = Comp { x0: r.x0.min(c.x0), y0: r.y0.min(c.y0), x1: r.x1.max(c.x1), y1: r.y1.max(c.y1), area: r.area + c.area };
+                v.push(k);
+            }
+            None => own_rules.push((c, vec![k])),
+        }
+    }
+    for (r, v) in own_rules {
+        for k in v {
+            role[k] = 2;
+            owner[k] = figures.len();
+        }
+        figures.push(r);
     }
 
     // ---- text lines, found from their baselines.
@@ -543,6 +699,33 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
             }
             i += 1;
         }
+    }
+    // What is left of such rows, in any mix of sizes: closer to a line than its
+    // letters are high, with little ink, and all of it over or under that line's
+    // letters. (In an index set in two columns the lines of one column do fall
+    // between those of the other, but beside their letters.)
+    let mut i = 0;
+    while i + 1 < baselines.len() {
+        let (a, b) = (baselines[i], baselines[i + 1]);
+        let own = |y: i32, other: i32| -> Vec<&Comp> { body_ids.iter().map(|&k| &comps[k]).filter(|c| crosses(c, y) && !crosses(c, other)).collect() };
+        let area = |v: &[&Comp]| v.iter().map(|c| c.area as f32).sum::<f32>();
+        let (va, vb) = (own(a, b), own(b, a));
+        let first_is_weak = area(&va) < area(&vb);
+        let (weak, strong, at) = if first_is_weak { (&va, &vb, b) } else { (&vb, &va, a) };
+        let share = area(weak) / area(strong).max(1.0);
+        let h = if strong.is_empty() { 0.0 } else { upper_quartile(&mut strong.iter().map(|c| c.h()).collect::<Vec<_>>()) as f32 };
+        let gap = (b - a) as f32;
+        if share < 0.3 && gap < 1.3 * h && (gap < 1.7 * unit || share < 0.06) {
+            let near = (0.5 * unit) as i32;
+            let line: Vec<&Comp> = body_ids.iter().map(|&k| &comps[k]).filter(|c| crosses(c, at)).collect();
+            let over: i32 = weak.iter().filter(|c| line.iter().any(|l| l.x0 < c.x1 + near && c.x0 < l.x1 + near)).map(|c| c.w()).sum();
+            if over as f32 >= 0.7 * weak.iter().map(|c| c.w()).sum::<i32>() as f32 {
+                baselines.remove(if first_is_weak { i } else { i + 1 });
+                i = i.saturating_sub(1);
+                continue;
+            }
+        }
+        i += 1;
     }
     let mut lines: Vec<LineAcc> = baselines.iter().map(|&b| LineAcc { baseline: b, ..Default::default() }).collect();
 
@@ -854,6 +1037,34 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
     let mut gaps_v: Vec<f32> = lines.windows(2).map(|w| (w[1].y0 - w[0].y0) as f32).collect();
     let line_pitch = median(&mut gaps_v).max(unit * 1.5);
 
+    // ---- small print (footnotes): the letter height of each line against the
+    // others. The height at which half the ink is reached, so that harakat, many
+    // but light, do not count.
+    let heavy: Vec<(f32, usize)> = lines
+        .iter()
+        .map(|l| {
+            let mut v: Vec<(i32, f32)> = l.members.iter().map(|&m| (comps[m].h(), comps[m].area as f32)).collect();
+            v.sort_by_key(|x| x.0);
+            let (total, top) = (v.iter().map(|x| x.1).sum::<f32>(), v.last().map_or(0, |x| x.0) as f32);
+            let mut sum = 0.0;
+            let h = v.iter().find(|x| { sum += x.1; sum >= total / 2.0 }).map_or(0, |x| x.0) as f32;
+            (h, v.iter().filter(|x| x.1 > 0.1 * top * top).count())
+        })
+        .collect();
+    let mut by_width: Vec<(f32, i32)> = lines.iter().zip(&heavy).map(|(l, h)| (h.0, l.x1 - l.x0)).collect();
+    by_width.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let half = by_width.iter().map(|x| x.1 as i64).sum::<i64>() / 2;
+    let mut sum = 0i64;
+    let usual = by_width.iter().find(|x| { sum += x.1 as i64; sum >= half }).map_or(0.0, |x| x.0);
+    if std::env::var("PDFAR_SIZES").is_ok() {
+        eprintln!("SIZES {} {:?}", usual / unit, heavy.iter().map(|h| (h.0 / usual, h.1)).collect::<Vec<_>>());
+    }
+    let sizes: Vec<f32> = heavy
+        .iter()
+        // of a few letters (a page number) the height says little
+        .map(|&(h, n)| if n >= 8 && h < 0.9 * usual && usual < 1.9 * unit { unit * h / usual } else { unit })
+        .collect();
+
     // ---- build the strip: each line/figure copied with only its own ink
     let pad = 2i32;
     struct Row {
@@ -947,12 +1158,22 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
                     }
                     words.push((s, e));
                 }
+                // a grain of dirt between two words is no word: far less ink than a
+                // printed dot. (Several of them are the thin dots of an index line.)
+                let grain = |&(s, e): &(i32, i32)| {
+                    let ink: f32 = l.members.iter().map(|&m| &comps[m]).filter(|c| c.x0 < e && c.x1 > s).map(|c| c.area as f32).sum();
+                    ink > 0.0 && ink < 0.005 * unit * unit
+                };
+                let grains = words.iter().filter(|w| grain(w)).count();
+                if grains < 4 && grains < words.len() {
+                    words.retain(|w| !grain(w));
+                }
                 words.reverse();
                 let words: Vec<WordBox> = words
                     .iter()
                     .map(|&(s, e)| WordBox { x0: (s - l.x0) as u32, x1: (e - l.x0 + 2 * pad) as u32 })
                     .collect();
-                let line_out = LineOut { sy, sh: rh, baseline, words, page_box };
+                let line_out = LineOut { sy, sh: rh, baseline, size: sizes[li], words, page_box };
 
                 // paragraph decisions
                 let tol = unit * 1.2;
@@ -1262,6 +1483,25 @@ mod tests {
     }
 
     #[test]
+    fn a_few_low_letters_under_a_line_are_no_line_but_a_column_is() {
+        let page = |low: &[(usize, usize, usize, usize)], first: usize| {
+            let mut boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+            for l in 0..5 {
+                for i in (if l == 2 { first } else { 0 })..11 {
+                    boxes.push((20 + i * 40, 28 + l * 60, 50 + i * 40, 52 + l * 60));
+                }
+            }
+            boxes.extend(low);
+            text_lines(&boxes).len()
+        };
+        let plain = page(&[], 0);
+        // the tails of three letters, cut off from them and as high as a letter
+        assert_eq!(page(&[(100, 174, 124, 194), (260, 174, 284, 194), (380, 174, 404, 194)], 0), plain);
+        // the same beside the letters of the line: a second column, set lower
+        assert_eq!(page(&[(20, 174, 44, 194), (54, 174, 78, 194), (88, 174, 112, 194)], 4), plain + 1);
+    }
+
+    #[test]
     fn harakat_of_large_text_make_no_line_over_small_footnotes() {
         // large text with a row of marks over it; the rest of the page is small print
         let mut boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -1327,6 +1567,37 @@ mod tests {
         let (lines, figures) = count(&words);
         assert_eq!(lines, 4);
         assert!(figures >= 1); // still shown
+    }
+
+    #[test]
+    fn a_page_number_on_a_rule_is_read_without_it() {
+        for touching in [false, true] {
+            let mut words: Vec<_> = (0..4).flat_map(|r| (0..10).map(move |k| (200 + k * 90, 300 + r * 80, 260 + k * 90, 330 + r * 80))).collect();
+            words.push((640, 660, 656, if touching { 690 } else { 684 }));
+            words.push((664, 660, 680, 684));
+            words.push((200, 690, 1070, 694));
+            let l = segment(&Gray { w: 1300, h: 1700, px: &page_with_words(&words, 1300, 1700) }).0;
+            let lines: Vec<_> = l.blocks.iter().flat_map(|b| if let Block::Paragraph { lines, .. } = b { lines.clone() } else { vec![] }).collect();
+            assert_eq!(lines.len(), 5);
+            let b = lines[4].page_box;
+            assert!(b[2] - b[0] < 60, "{:?}", b);
+            assert_eq!(l.blocks.len() - l.blocks.iter().filter(|b| matches!(b, Block::Paragraph { .. })).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_grain_between_two_words_is_no_word_but_a_full_stop_or_dash_is() {
+        let words = |extra: &[(usize, usize, usize, usize)]| {
+            let mut boxes: Vec<_> = (0..6).map(|i| (150 + i * 50, 100, 185 + i * 50, 120)).collect();
+            boxes.extend(extra);
+            text_lines(&boxes)[0].words.len()
+        };
+        let plain = words(&[]);
+        assert_eq!(words(&[(60, 110, 100, 111)]), plain + 1); // a thin dash
+        assert_eq!(words(&[(100, 110, 101, 111)]), plain); // a grain
+        assert_eq!(words(&[(100, 116, 103, 119)]), plain + 1); // a small full stop
+        assert_eq!(words(&[(100, 114, 106, 120)]), plain + 1); // a full stop
+        assert_eq!(words(&[(80, 110, 105, 113)]), plain + 1); // a dash
     }
 
     #[test]
