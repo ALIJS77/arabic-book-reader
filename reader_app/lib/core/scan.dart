@@ -33,7 +33,7 @@ const int _pad = 2; // must match scan.rs
 const List<String> ocrModels = ['kutub', 'kutub2', 'kutub3'];
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 13;
+const int ocrVersion = 14;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the

@@ -1036,6 +1036,28 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
     let right_margin = percentile(&mut rights, 0.9);
     let mut gaps_v: Vec<f32> = lines.windows(2).map(|w| (w[1].y0 - w[0].y0) as f32).collect();
     let line_pitch = median(&mut gaps_v).max(unit * 1.5);
+    // Text and footnotes, parted by a rule or a picture, each have their own
+    // line pitch, and notes often hang: the number stands out to the right and
+    // the lines after it are set in. (right edge, pitch, hanging) of each line
+    let mut set: Vec<(f32, f32, bool)> = Vec::with_capacity(lines.len());
+    let mut from = 0;
+    for i in 1..=lines.len() {
+        if i < lines.len() && !figures.iter().any(|f| f.y0 >= lines[i - 1].y0 && f.y0 < lines[i].y0) {
+            continue;
+        }
+        let part = &lines[from..i];
+        let mut gaps: Vec<f32> = part.windows(2).map(|w| (w[1].y0 - w[0].y0) as f32).collect();
+        let pitch = if gaps.len() > 1 { median(&mut gaps).max(line_pitch) } else { line_pitch };
+        let outer = percentile(&mut part.iter().map(|l| l.x1 as f32).collect::<Vec<_>>(), 0.95);
+        let set_in: Vec<usize> = (0..part.len()).filter(|&k| (1.2 * unit..6.0 * unit).contains(&(outer - part[k].x1 as f32))).collect();
+        let inner = median(&mut set_in.iter().map(|&k| part[k].x1 as f32).collect::<Vec<_>>());
+        let at_inner: Vec<usize> = set_in.into_iter().filter(|&k| (part[k].x1 as f32 - inner).abs() < 0.6 * unit).collect();
+        // a first line that is set in follows a short line, these follow full ones
+        let after_full = at_inner.iter().filter(|&&k| k > 0 && (part[k - 1].x0 as f32) < left_margin + 2.0 * unit).count();
+        let hanging = at_inner.len() >= 3 && 2 * at_inner.len() >= part.len() && after_full as f32 >= 0.7 * at_inner.len() as f32;
+        set.resize(i, (if hanging { inner } else { right_margin }, pitch, hanging));
+        from = i;
+    }
 
     // ---- small print (footnotes): the letter height of each line against the
     // others. The height at which half the ink is reached, so that harakat, many
@@ -1178,14 +1200,17 @@ pub fn segment(g: &Gray) -> (ScanLayout, u32, u32, Vec<u8>) {
                 // paragraph decisions
                 let tol = unit * 1.2;
                 let left_gap = l.x0 as f32 - left_margin;
+                let (right_margin, line_pitch, hanging) = set[li];
                 let right_gap = right_margin - l.x1 as f32;
                 let centered = left_gap > 2.0 * unit && right_gap > 2.0 * unit && (left_gap - right_gap).abs() < 1.5 * unit;
-                let indented = right_gap > tol;
+                let indented = right_gap > tol || hanging && right_gap < -tol;
                 let mut new_para = centered || indented || prev_line.is_none();
                 if let Some(pl) = prev_line {
                     let p = &lines[pl];
                     let pgap = p.x0 as f32 - left_margin; // previous line ended short
-                    if pgap > 2.0 * unit || (l.y0 - p.y0) as f32 > 1.6 * line_pitch {
+                    // the running head stands only a little apart from the text
+                    let apart = if pl == 0 { 1.25 } else { 1.6 };
+                    if pgap > 2.0 * unit || (l.y0 - p.y0) as f32 > apart * line_pitch {
                         new_para = true;
                     }
                 }
@@ -1567,6 +1592,20 @@ mod tests {
         let (lines, figures) = count(&words);
         assert_eq!(lines, 4);
         assert!(figures >= 1); // still shown
+    }
+
+    #[test]
+    fn hanging_footnotes_and_wider_text_are_paragraphs() {
+        // text of 4 lines, a rule, then two notes of 4 and 3 lines whose first line stands out
+        let row = |y: usize, x0: usize, x1: usize, h: usize| (0..).map(move |k| (x0 + k * 50, y, x0 + k * 50 + 36, y + h)).take_while(move |b| b.2 <= x1);
+        let mut words: Vec<(usize, usize, usize, usize)> = (0..4).flat_map(|r| row(200 + r * 110, 200, 1140, 26)).collect();
+        words.push((700, 640, 1130, 644));
+        for (r, out) in [true, false, false, false, true, false, false].into_iter().enumerate() {
+            words.extend(row(680 + r * 56, 200, if out { 1140 } else { 1040 }, 24));
+        }
+        let l = segment(&Gray { w: 1300, h: 1700, px: &page_with_words(&words, 1300, 1700) }).0;
+        let n: Vec<usize> = l.blocks.iter().filter_map(|b| if let Block::Paragraph { lines, .. } = b { Some(lines.len()) } else { None }).collect();
+        assert_eq!(n, [4, 4, 3]);
     }
 
     #[test]
