@@ -33,7 +33,7 @@ const int _pad = 2; // must match scan.rs
 const List<String> ocrModels = ['kutub', 'kutub2', 'kutub3'];
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 14;
+const int ocrVersion = 15;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the
@@ -110,7 +110,12 @@ class OcrWord {
   final int x0, y0, x1, y1;
   /// index of the text line (paragraph lines counted in order) it was read on
   final int? line;
-  const OcrWord(this.text, this.conf, this.x0, this.y0, this.x1, this.y1, [this.line]);
+
+  /// Set when [text] is the Mushaf's: what the OCR read, and the verse.
+  final String? read;
+  final String? verse;
+  const OcrWord(this.text, this.conf, this.x0, this.y0, this.x1, this.y1, [this.line, this.read, this.verse]);
+  OcrWord fromMushaf(String t, String where) => OcrWord(t, conf, x0, y0, x1, y1, line, text, where);
   Map<String, dynamic> toJson() => {'t': text, 'c': conf, 'b': [x0, y0, x1, y1], if (line != null) 'l': line};
   factory OcrWord.fromJson(Map<String, dynamic> j) {
     final b = (j['b'] as List).cast<int>();
@@ -135,6 +140,27 @@ String cleanOcrText(String t) {
   return t.replaceAll(',', '،').replaceAll(';', '؛').replaceAll('?', '؟');
 }
 
+/// The words of the verses the engine is sure of, taken from the Mushaf. The
+/// stored reading stays as it was read; this is done anew each time it is shown.
+List<OcrWord> withVerses(List<OcrWord> words, String Function(String) find) {
+  final out = [...words];
+  final found = jsonDecode(find(jsonEncode([for (final w in words) [w.text, w.conf]])));
+  if (found is! List) return out; // an error of the engine: as it was read
+  for (final v in found.cast<Map<String, dynamic>>()) {
+    final from = v['aya_from'] as int, to = v['aya_to'] as int;
+    final where = '${v['sura_name']} ${from == to ? from : '$from–$to'}';
+    for (final w in v['words'] as List) {
+      final i = (w as List)[0] as int;
+      out[i] = words[i].fromMushaf(w[1] as String, where);
+    }
+  }
+  return out;
+}
+
+// on its own, so that nothing else is sent along to the isolate
+Future<List<OcrWord>> _versesAside(List<OcrWord> words) =>
+    Isolate.run(() => withVerses(words, Pdfar.load().versesJson));
+
 /// A "word" made only of harakat (no letter) is noise from decorations.
 bool isOcrNoise(String t) => _onlyMarks.hasMatch(t);
 
@@ -154,6 +180,17 @@ class OcrReading {
     if (ws == null || ws.isEmpty) return null;
     return ws.map((e) => cleanOcrText(e.text)).join(' ');
   }
+
+  /// The verse a cut-out belongs to, when all its text is the Mushaf's.
+  String? verseOf(int b, int l, int w) {
+    final ws = byClip[(b, l, w)];
+    if (ws == null || ws.isEmpty) return null;
+    return ws.every((e) => e.verse != null || !_arabicLetter.hasMatch(e.text)) ? ws.map((e) => e.verse).nonNulls.firstOrNull : null;
+  }
+
+  /// What the OCR itself read there.
+  String? readOf(int b, int l, int w) =>
+      byClip[(b, l, w)]?.map((e) => cleanOcrText(e.read ?? e.text)).join(' ');
 
   int? confOf(int b, int l, int w) {
     final ws = byClip[(b, l, w)];
@@ -183,7 +220,7 @@ class OcrReading {
       if (c.$2 > x) x = c.$2;
     }
     if (best.$2 - best.$1 < 0.3 * h) return o;
-    return OcrWord(o.text, o.conf, best.$1, o.y0, best.$2, o.y1, o.line);
+    return OcrWord(o.text, o.conf, best.$1, o.y0, best.$2, o.y1, o.line, o.read, o.verse);
   }
 
   static OcrReading tie(ScanLayout lay, List<OcrWord> words) {
@@ -505,7 +542,7 @@ class ScanStore {
       final words = [
         for (final w in jsonDecode(await of.readAsString()) as List) OcrWord.fromJson(w as Map<String, dynamic>)
       ];
-      return OcrReading.tie(sp.layout, words);
+      return OcrReading.tie(sp.layout, await _versesAside(words));
     }();
     _ocr[pageNumber] = fut;
     fut.then<void>((_) {

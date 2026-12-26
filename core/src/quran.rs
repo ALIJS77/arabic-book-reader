@@ -1,5 +1,10 @@
 //! Quran verse detection: IDENTIFY and INFORM, never replace.
 //!
+//! One exception, asked for by the owner: the machine reading (OCR) of a scanned
+//! page. There the text is a guess anyway, and a verse that is surely
+//! recognised is shown from the Mushaf, marked as such ([`restore_verses`]).
+//! The text of a real PDF, and the picture of a scanned page, stay as they are.
+//!
 //! Books spell verses their own way («فَلَوْلاَ», «اُولُواْ», «حَرَجاً») while the
 //! Tanzil Mushaf text writes «فَلَوْلَا», «أُولُو», «حَرَجًا». The book's text is what
 //! is displayed; this module only finds which verse a quoted passage is, and
@@ -336,6 +341,327 @@ pub fn find_verses_at(paragraph: &str) -> Vec<(usize, VerseMatch)> {
     out
 }
 
+/// A verse recognised in the OCR of a scanned page.
+#[derive(Debug, Clone, Serialize)]
+pub struct Restored {
+    pub sura: u16,
+    pub sura_name: String,
+    pub aya_from: u16,
+    pub aya_to: u16,
+    /// First and last OCR word of the passage.
+    pub first: usize,
+    pub last: usize,
+    /// (OCR word, the same word from the Mushaf). A word of the passage that is
+    /// not sure is not listed: it stays as it was read.
+    pub words: Vec<(usize, String)>,
+    pub also_in: Vec<String>,
+}
+
+/// An OCR word: letters and marks, with what is written `before` and `after`.
+struct Tok {
+    at: usize,
+    before: String,
+    after: String,
+    keys: [String; 2],
+    sure: bool,
+    /// inside ﴿ … ﴾ or { … }
+    quoted: bool,
+    /// first / last word there
+    starts: bool,
+    ends: bool,
+    /// right after an opening / right before a closing bracket or quotation mark
+    opens: bool,
+    closes: bool,
+}
+
+fn letters(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Letters that have to change to turn one word into the other.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut diag = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let sub = diag + usize::from(a[i - 1] != b[j - 1]);
+            diag = row[j];
+            row[j] = sub.min(row[j] + 1).min(row[j - 1] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+const OPEN: [char; 7] = ['\u{FD3F}', '{', '«', '(', '[', '"', '“'];
+const CLOSE: [char; 7] = ['\u{FD3E}', '}', '»', ')', ']', '"', '”'];
+
+fn tokens(read: &[(String, u32)]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = vec![];
+    let mut opens = false;
+    // where a ﴿ or { stands and is closed again: a bracket that was misread must
+    // not make a verse of all that follows
+    let mut spans: Vec<(usize, usize)> = vec![];
+    let mut open: Option<usize> = None;
+    let mut starts = false;
+    for (at, (text, conf)) in read.iter().enumerate() {
+        let ch: Vec<char> = text.chars().collect();
+        let letter = |c: &char| ('\u{0621}'..='\u{064A}').contains(c) && *c != '\u{0640}' || *c == 'ٱ';
+        let part = |c: &char| letter(c) || crate::normalize::is_mark(*c) || *c == '\u{0640}';
+        let (a, b) = match (ch.iter().position(letter), ch.iter().rposition(part)) {
+            (Some(a), Some(b)) if b >= a => (a, b + 1),
+            _ => (ch.len(), ch.len()),
+        };
+        for c in &ch[..a] {
+            match c {
+                '\u{FD3F}' | '{' => (open, starts) = (Some(out.len()), true),
+                '\u{FD3E}' | '}' => spans.extend(open.take().map(|a| (a, out.len()))),
+                _ => {}
+            }
+            if OPEN.contains(c) {
+                opens = true;
+            } else if CLOSE.contains(c) {
+                if let Some(t) = out.last_mut() {
+                    t.closes = true;
+                }
+            }
+        }
+        if a == ch.len() {
+            continue; // a number or a sign
+        }
+        let core: String = ch[a..b].iter().collect();
+        let whole = ch[a..b].iter().all(part);
+        let key = |s: &str| if whole { skeleton(s) } else { String::new() };
+        // the small alef is written out by the Mushaf text: السمٰوات, الصلوٰة
+        let long = core.replace("وٰ", "ا").replace("ىٰ", "ى").replace('ٰ', "ا");
+        let after: String = ch[b..].iter().collect();
+        out.push(Tok {
+            at,
+            before: ch[..a].iter().collect(),
+            keys: [key(&core), key(&long)],
+            sure: *conf >= 70,
+            quoted: false,
+            starts: std::mem::take(&mut starts),
+            ends: after.contains(['\u{FD3E}', '}']),
+            opens: std::mem::take(&mut opens),
+            closes: after.contains(CLOSE),
+            after,
+        });
+        for c in &ch[b..] {
+            match c {
+                '\u{FD3F}' | '{' => (open, starts) = (Some(out.len()), true),
+                '\u{FD3E}' | '}' => spans.extend(open.take().map(|a| (a, out.len()))),
+                _ => {}
+            }
+            opens |= OPEN.contains(c) && !CLOSE.contains(c);
+        }
+    }
+    for (a, b) in spans {
+        out[a..b].iter_mut().for_each(|t| t.quoted = true);
+    }
+    out
+}
+
+/// OCR words against consecutive words of the Quran.
+#[derive(Clone)]
+struct Run {
+    first: usize, // tokens
+    last: usize,
+    q0: usize, // Quran words
+    q1: usize,
+    exact: usize,
+    letters: usize,
+    changed: usize,
+    words: Vec<(usize, Option<String>)>, // token, its word from the Mushaf
+}
+
+impl Quran {
+    fn same(&self, t: &Tok, q: usize) -> bool {
+        let k = &self.words[q].0;
+        if t.keys.contains(k) {
+            return true;
+        }
+        let bare = |s: &str| s.replace('ا', "");
+        // an alef the book does not write (السموات), or a small one not read
+        letters(&bare(k)) >= 4 && bare(&t.keys[0]) == bare(k)
+    }
+
+    /// The Mushaf word for a misread word; None when the book itself may well
+    /// have the other word (وما / فما, من / عن).
+    fn misread(&self, t: &Tok, q: usize) -> Option<String> {
+        let (a, b) = (&t.keys[0], &self.words[q].0);
+        let n = letters(a).min(letters(b));
+        // a good word that was read surely: outside verse brackets the book may be
+        // telling the verse in its own words («إذا أصابته مصيبة قال»)
+        if n < 2 || (t.sure && (n < 3 || !t.quoted) && self.by_skel.contains_key(a)) {
+            return None;
+        }
+        let first = |s: &str| s.strip_prefix(['و', 'ف']).unwrap_or(s).to_string();
+        if first(a) == first(b) || first(a) == *b || *a == first(b) {
+            return None;
+        }
+        let most = letters(b).div_ceil(4) + usize::from(!t.sure);
+        (distance(a, b) <= most.min(n - 1)).then(|| self.words[q].1.clone())
+    }
+
+    fn sura_of(&self, q: usize) -> u16 {
+        self.verses[self.words[q].2 as usize].0
+    }
+
+    fn run(&self, toks: &[Tok], first: usize, q0: usize) -> Run {
+        let sura = self.sura_of(q0);
+        let inside = |q: usize| q < self.words.len() && self.sura_of(q) == sura;
+        let full = |q: usize| Some(self.words[q].1.clone());
+        let mut r = Run {
+            first,
+            last: first,
+            q0,
+            q1: q0,
+            exact: 1,
+            letters: letters(&self.words[q0].0),
+            changed: 0,
+            words: vec![(first, full(q0))],
+        };
+        loop {
+            let (i, q) = (r.last + 1, r.q1 + 1);
+            if i >= toks.len() || !inside(q) || toks[i].starts || toks[r.last].ends {
+                break;
+            }
+            let same = |i: usize, q: usize| i < toks.len() && inside(q) && self.same(&toks[i], q);
+            if same(i, q) {
+                r.words.push((i, full(q)));
+                (r.last, r.q1) = (i, q);
+                r.exact += 1;
+                r.letters += letters(&self.words[q].0);
+                continue;
+            }
+            // two words read as one, one word read as two
+            if inside(q + 1) && toks[i].keys[0] == format!("{}{}", self.words[q].0, self.words[q + 1].0) {
+                r.words.push((i, Some(format!("{} {}", self.words[q].1, self.words[q + 1].1))));
+                (r.last, r.q1) = (i, q + 1);
+                r.exact += 1;
+                r.letters += letters(&toks[i].keys[0]);
+                continue;
+            }
+            if i + 1 < toks.len() && !toks[i].keys[0].is_empty() && format!("{}{}", toks[i].keys[0], toks[i + 1].keys[0]) == self.words[q].0 {
+                r.words.extend([(i, None), (i + 1, None)]);
+                (r.last, r.q1) = (i + 1, q);
+                r.exact += 1;
+                r.letters += letters(&self.words[q].0);
+                continue;
+            }
+            // one or two misread words between words that are right, or one that is
+            // another word in the book
+            let near = |k: usize| self.misread(&toks[i + k], q + k).is_some();
+            let gap = (1..=2).find(|g| same(i + g, q + g) && ((0..*g).all(near) || (*g == 1 && r.exact >= 2 && same(i + 2, q + 2))));
+            let Some(gap) = gap else { break };
+            for k in 0..gap {
+                r.words.push((i + k, self.misread(&toks[i + k], q + k)));
+                r.changed += 1;
+            }
+            (r.last, r.q1) = (i + gap - 1, q + gap - 1);
+        }
+        // between verse brackets the misread words at the ends belong to it too
+        while r.first > 0 && r.q0 > 0 && toks[r.first].quoted && !toks[r.first].starts && toks[r.first - 1].quoted && self.sura_of(r.q0 - 1) == sura {
+            let Some(w) = self.misread(&toks[r.first - 1], r.q0 - 1) else { break };
+            (r.first, r.q0) = (r.first - 1, r.q0 - 1);
+            r.words.insert(0, (r.first, Some(w)));
+            r.changed += 1;
+        }
+        while r.last + 1 < toks.len() && inside(r.q1 + 1) && toks[r.last].quoted && !toks[r.last].ends && toks[r.last + 1].quoted {
+            let Some(w) = self.misread(&toks[r.last + 1], r.q1 + 1) else { break };
+            (r.last, r.q1) = (r.last + 1, r.q1 + 1);
+            r.words.push((r.last, Some(w)));
+            r.changed += 1;
+        }
+        r
+    }
+
+    /// Whether so much agrees that it can be nothing but the verse.
+    fn certain(&self, toks: &[Tok], r: &Run) -> bool {
+        let (a, z) = (&toks[r.first], &toks[r.last]);
+        let many = if a.quoted && z.quoted { 2 } else { 3 };
+        if many * r.changed > r.exact {
+            return false;
+        }
+        if a.quoted && z.quoted {
+            return r.exact >= 3 || (r.exact == 2 && a.starts && z.ends && r.letters >= 8);
+        }
+        // from a verse bracket on whose closing one was not read, or in quotes
+        if a.starts || (a.opens && z.closes) {
+            return r.exact >= 4 && r.letters >= 14;
+        }
+        r.exact >= 6 && r.letters >= 22
+    }
+}
+
+/// The verses in the OCR words of a page (text and confidence, reading order),
+/// each with its words from the Mushaf. Signs and numbers around a word are
+/// kept. Where the same words stand in several places of the Quran and are
+/// written differently there, the word is left as it was read.
+pub fn restore_verses(read: &[(String, u32)]) -> Vec<Restored> {
+    let q = quran();
+    let toks = tokens(read);
+    let mut seen = std::collections::HashSet::new();
+    let mut runs: Vec<Run> = vec![];
+    for i in 0..toks.len() {
+        let mut from: Vec<u32> = toks[i].keys.iter().filter_map(|k| q.by_skel.get(k)).flatten().copied().collect();
+        from.sort_unstable();
+        from.dedup();
+        for p in from {
+            let p = p as usize;
+            if seen.contains(&(i, p)) || !(1..=2).any(|d| i + d < toks.len() && p + d < q.words.len() && q.same(&toks[i + d], p + d)) {
+                continue;
+            }
+            let r = q.run(&toks, i, p);
+            let mut at = p;
+            for (t, _) in &r.words {
+                seen.insert((*t, at));
+                at += 1;
+            }
+            if q.certain(&toks, &r) {
+                runs.push(r);
+            }
+        }
+    }
+    runs.sort_by_key(|r| (std::cmp::Reverse((r.exact, r.letters)), r.changed, r.q0));
+    let mut used = vec![false; toks.len()];
+    let mut out = vec![];
+    for (k, r) in runs.iter().enumerate() {
+        if used[r.first..=r.last].iter().any(|u| *u) {
+            continue;
+        }
+        used[r.first..=r.last].fill(true);
+        let others: Vec<&Run> = runs[k + 1..].iter().filter(|o| (o.first, o.last, o.exact) == (r.first, r.last, r.exact)).collect();
+        let words = r
+            .words
+            .iter()
+            .filter(|w| others.iter().all(|o| o.words.contains(w)))
+            .filter_map(|(t, w)| {
+                let t = &toks[*t];
+                w.as_ref().map(|w| (t.at, format!("{}{}{}", t.before, w, t.after)))
+            })
+            .collect();
+        let (a, b) = (&q.verses[q.words[r.q0].2 as usize], &q.verses[q.words[r.q1].2 as usize]);
+        let mut also_in: Vec<String> = others.iter().map(|o| q.place_name(o.q0)).collect();
+        also_in.dedup();
+        also_in.truncate(5);
+        out.push(Restored {
+            sura: a.0,
+            sura_name: q.chapter_names.get(a.0 as usize - 1).cloned().unwrap_or_default(),
+            aya_from: a.1,
+            aya_to: b.1,
+            first: toks[r.first].at,
+            last: toks[r.last].at,
+            words,
+            also_in,
+        });
+    }
+    out.sort_by_key(|r| r.first);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +727,67 @@ mod tests {
         assert_eq!((v[0].sura, v[0].aya_from), (9, 25));
         assert_eq!(v[0].citation.as_deref(), Some("التوبة/25"));
         assert_eq!(v[0].citation_agrees, Some(true));
+    }
+
+    fn restored(text: &str) -> (Vec<Restored>, String) {
+        let mut w: Vec<(String, u32)> = text.split_whitespace().map(|x| (x.to_string(), 90)).collect();
+        let r = restore_verses(&w);
+        for v in &r {
+            for (i, t) in &v.words {
+                w[*i].0 = t.clone();
+            }
+        }
+        (r, w.into_iter().map(|x| x.0).collect::<Vec<_>>().join(" "))
+    }
+
+    #[test]
+    fn misread_verses_are_restored() {
+        // a page of مكيال المكارم as it was read
+        let (r, t) = restored("قال: ﴿الله ور السموات والارض مثل ثوره كمشكوة فيها مِصبَاح﴾ [انا] وقال");
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].sura, r[0].aya_from), (24, 35));
+        assert_eq!(t.replace("\u{0651}\u{064e}", "\u{064e}\u{0651}"), "قال: ﴿اللَّهُ نُورُ السَّمَاوَاتِ وَالْأَرْضِ مَثَلُ نُورِهِ كَمِشْكَاةٍ فِيهَا مِصْبَاحٌ﴾ [انا] وقال");
+        // the closing bracket was not read
+        let (r, t) = restored("تعالى: ﴿الله ور السموات والأرض مثل نوره شكو المشكاة: محمد ﴿فيها مصباح﴾ أنا");
+        assert_eq!((r[0].sura, r[0].aya_from, r[0].words.len()), (24, 35, 6));
+        assert!(t.contains(" نُورُ ") && t.contains(" شكو المشكاة: محمد "), "{t}");
+        // over a number between two verses; its brackets stay
+        let (r, t) = restored("«الحمد لله رب العالمين (٢) الرحمن الرحيم (٣) مالك يوم الدين»(١) ثم");
+        assert_eq!((r[0].aya_from, r[0].aya_to), (2, 4));
+        assert!(t.ends_with("»(١) ثم") && t.contains(" (٢) ") && t.contains(" مَالِكِ "), "{t}");
+    }
+
+    #[test]
+    fn what_is_not_surely_a_verse_stays() {
+        for t in [
+            "وقال إن الله على كل شيء قدير وبالإجابة جدير",
+            "الحمد لله رب العالمين والصلاة والسلام على محمد وآله الطاهرين",
+            "لا إله إلا الله وحده لا شريك له له الملك وله الحمد يحيي ويميت",
+        ] {
+            assert_eq!(restored(t).1, t);
+        }
+        let own = "فإن المؤمن إذا أصابته مصيبة قال إنا لله وإنا إليه راجعون";
+        let (_, t) = restored(own);
+        assert!(t.starts_with("فإن المؤمن إذا أصابته"), "{t}");
+        // the book's own word is not turned into the Mushaf's
+        let (_, t) = restored("﴿فاتقوا الله ما استطعتم فاسمعوا وأطيعوا وأنفقوا خيرا لأنفسكم﴾");
+        assert!(t.contains(" فاسمعوا ") || t.contains("وَاسْمَعُوا"), "{t}");
+        assert!(!t.contains("وَاسْمَعُوا"), "{t}");
+    }
+
+    #[test]
+    fn a_verse_read_right_restores_to_itself() {
+        let q = quran();
+        for v in q.verses.iter().step_by(7).filter(|v| v.2.split_whitespace().count() >= 6) {
+            let bare: String = v.2.chars().filter(|c| !crate::normalize::is_mark(*c)).collect();
+            for text in [&v.2, &bare] {
+                let (r, t) = restored(&format!("﴿{text}﴾"));
+                assert!(!r.is_empty(), "{}:{}", v.0, v.1);
+                if r.len() == 1 && r[0].also_in.is_empty() && r[0].words.len() == v.2.split_whitespace().count() {
+                    // to the letter: Tanzil's text may not be changed
+                    assert_eq!(t, format!("﴿{}﴾", v.2));
+                }
+            }
+        }
     }
 }

@@ -186,7 +186,7 @@ class _ScanPageViewState extends State<ScanPageView> {
     } else if (_ocrError != null) {
       msg = 'تعذّرت قراءة OCR: $_ocrError';
     } else {
-      msg = 'نص OCR غير موثّق: اضغط أي كلمة لمقارنتها بأصلها. الكلمات المظلّلة مشكوك فيها، والصور كلمات لم يقرأها OCR.';
+      msg = 'نص OCR غير موثّق: اضغط أي كلمة لمقارنتها بأصلها. الكلمات المظلّلة مشكوك فيها، والصور كلمات لم يقرأها OCR، والآيات الملوّنة نصّها من المصحف.';
     }
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
@@ -223,12 +223,16 @@ class _ScanPageViewState extends State<ScanPageView> {
         final text = ocr?.textOf(bi, li, wi);
         if (text != null) {
           final conf = ocr!.confOf(bi, li, wi) ?? 0;
-          final style = conf < ocrDoubtful ? textStyle.copyWith(backgroundColor: Colors.orange.withValues(alpha: 0.25)) : textStyle;
+          final verse = ocr.verseOf(bi, li, wi);
+          final style = verse != null
+              ? textStyle.copyWith(color: c.verse, backgroundColor: c.verseBackground)
+              : conf < ocrDoubtful ? textStyle.copyWith(backgroundColor: Colors.orange.withValues(alpha: 0.25)) : textStyle;
           final tp = TextPainter(text: TextSpan(text: text, style: style), textDirection: TextDirection.rtl, maxLines: 1)..layout();
           items.add((
             w: tp.width,
             child: GestureDetector(
-              onTap: () => _compare(p, src, line.baseline, text, conf),
+              onTap: () => _compare(p, src, line.baseline, verse != null ? ocr.readOf(bi, li, wi) : text, conf,
+                  verse: verse, mushaf: text),
               child: Text(text, style: style, textDirection: TextDirection.rtl, maxLines: 1, softWrap: false),
             ),
           ));
@@ -292,7 +296,7 @@ class _ScanPageViewState extends State<ScanPageView> {
     });
   }
 
-  void _compare(ScanPage p, Rect src, int baseline, String? text, int conf) {
+  void _compare(ScanPage p, Rect src, int baseline, String? text, int conf, {String? verse, String? mushaf}) {
     showModalBottomSheet(
       context: context,
       showDragHandle: true,
@@ -309,6 +313,13 @@ class _ScanPageViewState extends State<ScanPageView> {
             ),
           ),
           const SizedBox(height: 16),
+          if (verse != null) ...[
+            Text('من المصحف (سورة $verse):', style: _ar.copyWith(fontSize: 15, color: Colors.grey.shade700)),
+            const SizedBox(height: 4),
+            Text(mushaf ?? '',
+                textAlign: TextAlign.center, textDirection: TextDirection.rtl, style: _ar.copyWith(fontSize: 34, color: widget.colors.verse)),
+            const SizedBox(height: 16),
+          ],
           Text('قراءة OCR (غير موثّقة):', style: _ar.copyWith(fontSize: 15, color: Colors.grey.shade700)),
           const SizedBox(height: 4),
           Text(text ?? '— لم يقرأها OCR —',

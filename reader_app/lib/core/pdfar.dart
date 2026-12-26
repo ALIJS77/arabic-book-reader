@@ -33,6 +33,7 @@ class Pdfar {
   late final _echo = _lib.lookupFunction<_EchoC, _EchoC>('pdfar_echo');
   late final _version = _lib.lookupFunction<_VerC, _VerD>('pdfar_pipeline_version');
   late final _scanVersion = _lib.lookupFunction<_VerC, _VerD>('pdfar_scan_version');
+  late final _verses = _lib.lookupFunction<_EchoC, _EchoC>('pdfar_verses');
   late final _segment = _lib.lookupFunction<_SegC, _SegD>('pdfar_segment');
 
   Pdfar._(this._lib);
@@ -91,6 +92,17 @@ class Pdfar {
     final c = s.toNativeUtf8();
     try {
       return _take(_echo(c));
+    } finally {
+      malloc.free(c);
+    }
+  }
+
+  /// Verses among OCR words: JSON `[[text, confidence], …]` in, JSON list of
+  /// passages with their words from the Mushaf out.
+  String versesJson(String words) {
+    final c = words.toNativeUtf8();
+    try {
+      return _take(_verses(c));
     } finally {
       malloc.free(c);
     }

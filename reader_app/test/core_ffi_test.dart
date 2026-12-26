@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:book_reader/core/models.dart';
 import 'package:book_reader/core/pdfar.dart';
+import 'package:book_reader/core/scan.dart';
 import 'package:book_reader/core/search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -18,6 +19,21 @@ void main() {
     final p = Pdfar.load(libraryPath: lib);
     const s = 'بِسْمِ اللَّهِ الرَّحْمَٰنِ ﴿١﴾ لله ﷲ abc';
     expect(p.echo(s), s);
+  }, skip: skip);
+
+  test('a sure verse is shown from the Mushaf, the rest as it was read', () {
+    final p = Pdfar.load(libraryPath: lib);
+    final read = 'قال: ﴿الله ور السموات والارض مثل ثوره كمشكوة فيها مصباح﴾(١) وقال'.split(' ');
+    final w = withVerses([for (final t in read) OcrWord(t, 90, 0, 0, 1, 1, 0)], p.versesJson);
+    expect(w.first.text, 'قال:');
+    expect(w.first.verse, isNull);
+    expect(w[2].text, 'نُورُ');
+    expect(w[2].read, 'ور');
+    expect(w[2].verse, 'النور 35');
+    expect(w[9].text, startsWith('مِصْبَاحٌ﴾(١)'));
+    expect(w.last.verse, isNull);
+    // an engine error leaves the reading alone
+    expect(withVerses(w, (_) => '{"error": "x"}').length, w.length);
   }, skip: skip);
 
   test('pages 1-2 equal the owner-verified text', () {

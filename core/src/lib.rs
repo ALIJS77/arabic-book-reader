@@ -282,6 +282,20 @@ pub extern "C" fn pdfar_pipeline_version() -> u32 {
     PIPELINE_VERSION
 }
 
+/// Verses in the OCR words of a page: JSON `[[text, confidence], …]` in, JSON
+/// list of [`quran::Restored`] out.
+#[no_mangle]
+pub extern "C" fn pdfar_verses(words: *const c_char) -> *mut c_char {
+    if words.is_null() {
+        return to_c(err_json("null words"));
+    }
+    let s = unsafe { CStr::from_ptr(words) }.to_string_lossy().into_owned();
+    guard(std::panic::AssertUnwindSafe(|| match serde_json::from_str::<Vec<(String, u32)>>(&s) {
+        Ok(w) => serde_json::to_string(&quran::restore_verses(&w)).unwrap(),
+        Err(e) => err_json(&e.to_string()),
+    }))
+}
+
 /// Version of the scanned-page segmentation (cache key for strips).
 pub const SCAN_VERSION: u32 = 12;
 
