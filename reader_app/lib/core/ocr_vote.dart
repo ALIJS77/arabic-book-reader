@@ -59,7 +59,8 @@ int _middle(List<String> t) {
 
 /// The words of a line from its [readings]. A word keeps the box of the reading
 /// it is taken from. One no two readings agree on is marked doubtful. With
-/// [words], a reading that is no word gives way to one that is.
+/// [words], a reading that is no word gives way to one that is. What no second
+/// reading comes near is [OcrWord.unsure].
 List<OcrWord> voteLine(List<List<OcrWord>> readings, [WordList? words]) {
   if (readings.length == 1) return readings.single;
   final pivot = _middle([for (final r in readings) r.map((w) => w.text).join(' ')]);
@@ -92,7 +93,9 @@ List<OcrWord> voteLine(List<List<OcrWord>> readings, [WordList? words]) {
     }
   }
   final out = <OcrWord>[];
+  var backed = 0, alone = 0;
   for (final s in slots) {
+    final from = out.length;
     final texts = [for (final c in s) c.map((w) => w.text).join(' ')];
     final votes = [for (final t in texts) texts.where((x) => x == t).length];
     final most = votes.reduce(math.max);
@@ -109,8 +112,22 @@ List<OcrWord> voteLine(List<List<OcrWord>> readings, [WordList? words]) {
     } else {
       out.addAll([for (final o in s[middle]) _with(o, math.min(o.conf, 50))]);
     }
+    // whether a second model read nearly the same letters and digits
+    final word = out.sublist(from).map((o) => o.text).join().replaceAll(_sign, '');
+    if (word.isEmpty) continue;
+    if (texts.where((t) => _alike(word, t.replaceAll(_sign, '')) >= 0.8).length > 1) {
+      backed++;
+    } else {
+      alone++;
+      for (var i = from; i < out.length; i++) {
+        out[i] = out[i].but(unsure: true);
+      }
+    }
   }
-  return out;
+  // most of the line is guesswork (a decorated heading, a table): all of it
+  return alone > backed ? [for (final o in out) o.but(unsure: true)] : out;
 }
 
-OcrWord _with(OcrWord o, int conf) => OcrWord(o.text, conf, o.x0, o.y0, o.x1, o.y1, o.line);
+OcrWord _with(OcrWord o, int conf) => o.but(conf: conf);
+
+final _sign = RegExp('[^\u0621-\u064a٠-٩0-9]');

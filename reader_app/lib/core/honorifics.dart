@@ -58,7 +58,7 @@ List<OcrWord> spellHonorifics(List<OcrWord> line) {
   ];
 }
 
-OcrWord _as(OcrWord w, String text) => OcrWord(text, w.conf, w.x0, w.y0, w.x1, w.y1, w.line);
+OcrWord _as(OcrWord w, String text) => w.but(text: text);
 
 String _bare(String t) => t.replaceAll(RegExp('[\u064b-\u0652\u0670]'), '');
 

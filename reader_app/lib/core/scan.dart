@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'ocr_engine.dart';
 import 'honorifics.dart';
 import 'ocr_vote.dart';
+import 'page_number.dart';
 import 'word_list.dart';
 import '../widgets/page_image.dart';
 import 'pdfar.dart';
@@ -33,7 +34,7 @@ const int _pad = 2; // must match scan.rs
 const List<String> ocrModels = ['kutub', 'kutub2', 'kutub3'];
 
 /// Bump when the model or the way it is run changes: old readings are redone.
-const int ocrVersion = 15;
+const int ocrVersion = 16;
 
 /// Lines are widened this much for the OCR. Arabic stacks letters and marks on
 /// one another, and Tesseract writes at most one of them per step across the
@@ -111,15 +112,27 @@ class OcrWord {
   /// index of the text line (paragraph lines counted in order) it was read on
   final int? line;
 
-  /// Set when [text] is the Mushaf's: what the OCR read, and the verse.
+  /// Set when [text] is not what the OCR read: that, and the verse of the
+  /// Mushaf it is from (none for a page number put right).
   final String? read;
   final String? verse;
-  const OcrWord(this.text, this.conf, this.x0, this.y0, this.x1, this.y1, [this.line, this.read, this.verse]);
+
+  /// No two models read anything alike here, or in most of the line: the text is
+  /// wrong nine times in ten, so the picture is shown instead.
+  final bool unsure;
+  const OcrWord(this.text, this.conf, this.x0, this.y0, this.x1, this.y1,
+      [this.line, this.read, this.verse, this.unsure = false]);
   OcrWord fromMushaf(String t, String where) => OcrWord(t, conf, x0, y0, x1, y1, line, text, where);
-  Map<String, dynamic> toJson() => {'t': text, 'c': conf, 'b': [x0, y0, x1, y1], if (line != null) 'l': line};
+  OcrWord numbered(String t) => OcrWord(t, 90, x0, y0, x1, y1, line, text);
+
+  /// The same word with another text, confidence or [unsure].
+  OcrWord but({String? text, int? conf, bool? unsure}) =>
+      OcrWord(text ?? this.text, conf ?? this.conf, x0, y0, x1, y1, line, read, verse, unsure ?? this.unsure);
+  Map<String, dynamic> toJson() =>
+      {'t': text, 'c': conf, 'b': [x0, y0, x1, y1], if (line != null) 'l': line, if (unsure) 'u': 1};
   factory OcrWord.fromJson(Map<String, dynamic> j) {
     final b = (j['b'] as List).cast<int>();
-    return OcrWord(j['t'] as String, j['c'] as int, b[0], b[1], b[2], b[3], j['l'] as int?);
+    return OcrWord(j['t'] as String, j['c'] as int, b[0], b[1], b[2], b[3], j['l'] as int?, null, null, j['u'] == 1);
   }
 }
 
@@ -175,9 +188,10 @@ class OcrReading {
   final Map<(int, int, int), (int, int, int)> joined;
   OcrReading(this.byClip, this.unplaced, [this.joined = const {}]);
 
+  /// The text of a cut-out; none where its picture is to be shown.
   String? textOf(int b, int l, int w) {
     final ws = byClip[(b, l, w)];
-    if (ws == null || ws.isEmpty) return null;
+    if (ws == null || ws.isEmpty || ws.any((e) => e.unsure)) return null;
     return ws.map((e) => cleanOcrText(e.text)).join(' ');
   }
 
@@ -220,7 +234,7 @@ class OcrReading {
       if (c.$2 > x) x = c.$2;
     }
     if (best.$2 - best.$1 < 0.3 * h) return o;
-    return OcrWord(o.text, o.conf, best.$1, o.y0, best.$2, o.y1, o.line, o.read, o.verse);
+    return OcrWord(o.text, o.conf, best.$1, o.y0, best.$2, o.y1, o.line, o.read, o.verse, o.unsure);
   }
 
   static OcrReading tie(ScanLayout lay, List<OcrWord> words) {
@@ -440,7 +454,7 @@ class ScanStore {
   }
 
   final Map<int, Future<ScanPage>> _pages = {};
-  final Map<int, Future<OcrReading>> _ocr = {};
+  final Map<int, Future<(ScanLayout, List<OcrWord>)>> _ocr = {};
   Future<void> _queue = Future.value();
 
   Future<T> _serial<T>(Future<T> Function() job) {
@@ -531,7 +545,14 @@ class ScanStore {
 
   /// OCR of a page, tied to its cut-outs. It stops with [OcrAbandoned] once
   /// [wanted] is false for everyone who asked for the page.
-  Future<OcrReading> ocr(int pageNumber, {bool Function()? wanted}) {
+  Future<OcrReading> ocr(int pageNumber, {bool Function()? wanted}) async {
+    final (layout, words) = await _words(pageNumber, wanted);
+    // anew each time: a page read before its neighbours has its number put
+    // right once they are known
+    return OcrReading.tie(layout, withPageNumber(words, pageNumber, await _numbersAround(pageNumber)));
+  }
+
+  Future<(ScanLayout, List<OcrWord>)> _words(int pageNumber, bool Function()? wanted) {
     (_wanted[pageNumber] ??= []).add(wanted ?? () => true);
     final f = _ocr[pageNumber];
     if (f != null) return f;
@@ -542,7 +563,7 @@ class ScanStore {
       final words = [
         for (final w in jsonDecode(await of.readAsString()) as List) OcrWord.fromJson(w as Map<String, dynamic>)
       ];
-      return OcrReading.tie(sp.layout, await _versesAside(words));
+      return (sp.layout, await _versesAside(words));
     }();
     _ocr[pageNumber] = fut;
     fut.then<void>((_) {
@@ -553,6 +574,29 @@ class ScanStore {
       _wanted.remove(pageNumber);
     });
     return fut;
+  }
+
+  /// The page numbers read so far (none: a page without one).
+  final Map<int, int?> _numbers = {};
+
+  /// Those of the pages nearest to [page] that have been read.
+  Future<Map<int, int>> _numbersAround(int page) async {
+    final name = RegExp('^p(\\d+)\\.ocr$ocrVersion\\.json\$');
+    final pages = [
+      await for (final f in Directory(bookDir).list())
+        if (name.firstMatch(f.uri.pathSegments.last) case final m?) int.parse(m[1]!)
+    ]..sort((a, b) => (a - page).abs().compareTo((b - page).abs()));
+    final out = <int, int>{};
+    for (final p in pages.take(30)) {
+      if (p == page) continue;
+      if (!_numbers.containsKey(p)) {
+        final words = jsonDecode(await File(_ocrFile(p)).readAsString()) as List;
+        _numbers[p] = pageNumberIn([for (final w in words) OcrWord.fromJson(w as Map<String, dynamic>)])?.$2;
+      }
+      if (_numbers[p] case final n?) out[p] = n;
+      if (out.length == 12) break;
+    }
+    return out;
   }
 
   /// OCR reads the cut lines, not the page, and one line at a time: Tesseract
@@ -605,7 +649,7 @@ class ScanStore {
         int stripX(int x) => (x / ocrStretch).round() + dx;
         read[i] = [
           for (final o in spellHonorifics(voteLine(readings, known)))
-            OcrWord(o.text, o.conf, stripX(o.x0), o.y0 + dy, stripX(o.x1), o.y1 + dy, i)
+            OcrWord(o.text, o.conf, stripX(o.x0), o.y0 + dy, stripX(o.x1), o.y1 + dy, i, null, null, o.unsure)
         ];
       }
     }
